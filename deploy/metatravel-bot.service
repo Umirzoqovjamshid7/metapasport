@@ -1,0 +1,13 @@
+[Unit]
+Description=Meta Travel pasport boti
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/metatravel-bot
+ExecStart=/opt/metatravel-bot/venv/bin/python main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

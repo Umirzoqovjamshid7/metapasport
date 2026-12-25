@@ -1,0 +1,366 @@
+"""Meta Travel pasport boti: Telegram topik -> Google Sheets."""
+import asyncio
+import json
+import logging
+from html import escape
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command as Cmd
+from aiogram.types import Message, ReactionTypeEmoji
+
+from . import config
+from .parser import fill_fields, parse_caption, parse_command, pick_targets, split_money
+from .passport import BadFile, Reader
+from .sheets import Sheet, explain
+from .store import Store
+
+log = logging.getLogger("metatravel")
+RETRY = [10, 60, 300, 900, 3600]  # soniya
+PENDING_WAIT = 600  # pasportlar o'qilayotganda kelgan buyruq shuncha soniyagacha kutadi
+dp = Dispatcher()
+
+
+def msg_link(chat: int, mid: int) -> str:
+    s = str(chat)
+    return f"https://t.me/c/{s[4:]}/{mid}" if s.startswith("-100") and mid else ""
+
+
+async def notify(bot, text: str, chat: int = 0, mid: int = 0):
+    """Adminlarga shaxsiy xabar. Guruhga hech qachon yozilmaydi."""
+    if link := msg_link(chat, mid):
+        text += f"\n{link}"
+    if not config.ADMIN_IDS:
+        log.info("Xabar (ADMIN_IDS yo'q): %s", text)
+        return
+    for uid in config.ADMIN_IDS:
+        try:
+            await bot.send_message(uid, text[:4000], disable_web_page_preview=True)
+        except Exception as e:
+            log.warning("Adminga (%s) yozilmadi: %s. U botga shaxsiy chatda /start bosganmi?", uid, e)
+
+
+async def hide(m: Message):
+    """Guruhdagi buyruq xabarini o'chiradi, iz qolmasin (bot admin bo'lishi kerak)."""
+    if m.chat.type != "private":
+        try:
+            await m.delete()
+        except Exception:
+            pass
+
+
+class App:
+    def __init__(self, bot, store, sheet, reader):
+        self.bot, self.store, self.sheet, self.reader = bot, store, sheet, reader
+        self.lock = asyncio.Lock()  # jadvalga navbat bilan yoziladi
+        self.ocr = asyncio.Semaphore(4)
+
+    async def sheet_call(self, fn, *a):
+        async with self.lock:
+            return await asyncio.to_thread(fn, *a)
+
+    async def say(self, chat, reply_to, grp, text):
+        """Guruhga hech narsa yozilmaydi (bot bilinmasin): xabar faqat adminlarga shaxsiy chatda boradi."""
+        await notify(self.bot, text, chat, reply_to)
+
+    async def react(self, chat, mid, ok: bool):
+        """Guruhdagi xabarga reaksiya: jadvalga yozildi (OK_REACTION) yoki yozilmadi (FAIL_REACTION)."""
+        emoji = config.OK_REACTION if ok else config.FAIL_REACTION
+        if not emoji:
+            return
+        try:
+            await self.bot.set_message_reaction(chat, mid, [ReactionTypeEmoji(emoji=emoji)])
+        except Exception as e:
+            log.warning("Reaksiya qo'yilmadi %s/%s (%s): %s", chat, mid, emoji, e)
+
+    # ---------------- pasportlar
+    async def worker(self):
+        while True:
+            try:
+                due = self.store.due()
+                if due:
+                    await asyncio.gather(*(self.process(c, g, ms) for (c, g), ms in due.items()))
+            except Exception:
+                log.exception("Navbatda xato")
+            await asyncio.sleep(1)
+
+    async def read_one(self, m):
+        """O'qilgan qatorlar yoki None (keyinroq qayta uriniladi / fayl yaroqsiz)."""
+        if m["result"]:
+            return json.loads(m["result"])
+        try:
+            async with self.ocr:
+                buf = await self.bot.download(m["file_id"])
+                rows = await self.reader.read(buf.read(), bool(m["is_pdf"]))
+        except (BadFile, TelegramBadRequest) as e:
+            log.warning("Fayl yaroqsiz %s/%s: %s", m["chat"], m["msg"], e)
+            self.store.finish(m["chat"], m["msg"], "bad")
+            await self.react(m["chat"], m["msg"], False)
+            await self.say(m["chat"], m["msg"], m["grp"],
+                           "⚠️ Bu faylni o'qib bo'lmadi. Aniqroq rasm qilib qayta tashlang.")
+            return None
+        except Exception as e:
+            await self.failed(m, e)
+            return None
+        self.store.set_result(m["chat"], m["msg"], rows)
+        return rows
+
+    async def failed(self, m, e):
+        log.error("Xato %s/%s: %s: %s", m["chat"], m["msg"], type(e).__name__, e)
+        if not self.store.retry(m["chat"], m["msg"], RETRY):
+            await self.react(m["chat"], m["msg"], False)
+            await self.say(m["chat"], m["msg"], m["grp"],
+                           "❌ Bu pasport jadvalga yozilmadi. Muammo tuzatilgach /qayta deb yozing.")
+
+    async def process(self, chat, grp, msgs):
+        results = await asyncio.gather(*(self.read_one(m) for m in msgs))
+        ready = [(m, r) for m, r in zip(msgs, results) if r is not None]
+        if not ready:
+            return
+        common = "\n".join(self.store.captions(chat, grp))
+        rows, new = [], []
+        for m, people in ready:
+            # Albomda izoh odatda bitta rasmda turadi va hammasiga tegishli
+            own = parse_caption(m["caption"], config.OPERATORS)
+            all_ = parse_caption(common, config.OPERATORS)
+            for i, p in enumerate(people):
+                key = f"{chat}:{m['msg']}:{i:02d}"
+                rows.append({"id": key, "day": m["day"], "name": p["name"],
+                             **{f: getattr(own, f) or getattr(all_, f) for f in ("days", "price", "operator", "date")},
+                             "note": "" if p["ok"] else "Ismni tekshiring"})
+                new.append((key, m["msg"], p["name"]))
+        if rows:
+            try:
+                await self.sheet_call(self.sheet.append, rows)
+            except Exception as e:
+                for m, _ in ready:
+                    await self.failed(m, e)
+                return
+        for key, msg, name in new:
+            self.store.add_passport(key, chat, grp, msg, name)
+        for m, _ in ready:
+            self.store.finish(chat, m["msg"])
+        has_caption = bool(parse_caption(common, config.OPERATORS).days)
+        for m, people in ready:
+            if people:
+                await self.react(chat, m["msg"], True)
+            elif has_caption:  # izohli albomdagi rasm, lekin pasport o'qilmadi
+                await self.react(chat, m["msg"], False)
+        if rows:
+            text = self.report(chat, grp, rows)
+            if missed := sum(1 for _, people in ready if not people):
+                text += f"\n⚠️ Yana {missed} ta rasmda pasport o'qilmadi. Aniqroq rasm qilib qayta tashlang."
+            await self.say(chat, msgs[0]["msg"], grp, text)
+        elif has_caption:
+            await self.say(chat, msgs[0]["msg"], grp, "⚠️ Bu rasmda pasport topilmadi, jadvalga yozilmadi.")
+
+    def report(self, chat, grp, rows):
+        nums = {p["key"]: i for i, p in enumerate(self.store.passports(chat, grp), 1)}
+        out = [f"✅ Jadvalga yozildi: {len(rows)} ta"]
+        for r in rows:
+            out.append(f"№{nums[r['id']]} {escape(r['name'])}" + (" ⚠️ ismni tekshiring" if r["note"] else ""))
+        r = rows[0]
+        info = [f"{r['days']} kunlik" if r["days"] else "", str(r["price"]), r["operator"], r["date"]]
+        out.append("\n" + escape(" | ".join(x for x in info if x)))
+        lack = [t for f, t in (("days", "necha kunlik"), ("price", "narxi"), ("operator", "operator ismi"))
+                if any(not x[f] for x in rows)]
+        if lack:
+            out.append(f"⚠️ Izohda yo'q: {', '.join(lack)}. Shu xabarga reply qilib yozing, "
+                       "masalan: 7 kunlik 1100 Ziyoda")
+        return "\n".join(out).replace("\n\n\n", "\n\n")
+
+    # ---------------- reply
+    async def reply(self, m: Message, grp: str, text: str) -> bool:
+        """True = bu buyruq edi (bajarildi yoki javob berildi)."""
+        chat, mid = m.chat.id, m.message_id
+        cmd = parse_command(text)
+        details = cmd is None and bool(self.fill_fields(chat, grp, text))
+        if cmd is None and not details:
+            return False
+        if self.store.is_done(chat, mid):
+            return True
+        # Guruhga "kuting" deb yozib bo'lmaydi: pasportlar o'qilib bo'lguncha jim kutamiz
+        for _ in range(PENDING_WAIT):
+            if not self.store.is_pending(chat, grp):
+                break
+            await asyncio.sleep(1)
+        else:
+            await self.react(chat, mid, False)
+            await self.say(chat, mid, grp, "⏳ Pasportlar o'qilmay qoldi, bu buyruq bajarilmadi: " + escape(text))
+            return True
+        people = self.store.passports(chat, grp)
+        if not people:
+            return False
+        if cmd and cmd.kind == "ask" and not (len(people) == 1 and "otkaz" in cmd.ask):
+            await self.react(chat, mid, False)
+            await self.say(chat, mid, grp, cmd.ask)
+            return True
+        keys = [p["key"] for p in people]
+        names = {p["key"]: p["name"] for p in people}
+        nums = {k: i for i, k in enumerate(keys, 1)}
+        try:
+            if details:
+                fields = self.fill_fields(chat, grp, text)  # pasportlar endi o'qilgan: qayta hisoblaymiz
+                if not fields:
+                    return False
+                await self.fill(chat, mid, grp, people, fields)
+                self.store.mark_done(chat, mid)
+                await self.react(chat, mid, True)
+                return True
+            t = pick_targets(text, [p["name"] for p in people], config.OPERATORS)
+            if t.error:
+                await self.react(chat, mid, False)
+                await self.say(chat, mid, grp, t.error)
+                return True
+            keys = [keys[i] for i in t.idx]
+            if cmd.kind == "pay":
+                split = (lambda n: [cmd.money] * n) if cmd.each or cmd.fix else (lambda n: split_money(cmd.money, n))
+                res = await self.sheet_call(self.sheet.pay, keys, split, t.explicit, cmd.fix)
+                head, lines = "💰 To'lov yozildi", [(k, f": {v}") for k, v in res]
+                if len(res) > 1 and not cmd.each and not cmd.fix:
+                    head += f" (summa {len(res)} kishiga teng bo'lindi)"
+            elif cmd.kind == "restore":
+                head, lines = "↩️ Otkaz bekor qilindi", [(k, "") for k in
+                                                        await self.sheet_call(self.sheet.restore, keys)]
+            else:
+                head, lines = "🔴 Otkaz belgilandi", [(k, "") for k in
+                                                     await self.sheet_call(self.sheet.refuse, keys)]
+        except Exception:
+            log.exception("Reply bajarilmadi")
+            await self.react(chat, mid, False)
+            await self.say(chat, mid, grp, "❌ Jadvalga yozib bo'lmadi. Jadvalni tekshirib, qayta yozing.")
+            return True
+        self.store.mark_done(chat, mid)
+        await self.react(chat, mid, bool(lines))
+        if not lines:
+            await self.say(chat, mid, grp, "⚠️ Bu pasportlar jadvalda topilmadi (qator o'chirilgan bo'lishi mumkin).")
+        else:
+            await self.say(chat, mid, grp, head + "\n" + "\n".join(
+                f"№{nums[k]} {escape(names[k])}{escape(s)}" for k, s in lines))
+        return True
+
+    def known(self, chat, grp) -> dict:
+        """Shu pasportlar haqida ma'lum narsalar: izohdan + keyin reply bilan to'ldirilganlar."""
+        cap = parse_caption("\n".join(self.store.captions(chat, grp)), config.OPERATORS)
+        have = {f: getattr(cap, f) for f in ("days", "price", "operator", "date") if getattr(cap, f) != ""}
+        return {**have, **self.store.filled(chat, grp)}
+
+    def fill_fields(self, chat, grp, text) -> dict:
+        names = [p["name"] for p in self.store.passports(chat, grp)]
+        return fill_fields(text, config.OPERATORS, self.known(chat, grp), names)
+
+    async def fill(self, chat, mid, grp, people, fields):
+        """Operator keyin to'ldirdi: jadvalga yozamiz va eslab qolamiz (keyingi reply'lar uchun)."""
+        n = await self.sheet_call(self.sheet.update, {p["key"]: fields for p in people})
+        self.store.set_filled(chat, grp, fields)
+        await self.say(chat, mid, grp, f"✏️ {n} ta qator to'ldirildi: " +
+                       escape(" | ".join(str(v) for v in fields.values())))
+
+    async def caption_edited(self, chat, mid, text):
+        grp = self.store.set_caption(chat, mid, text)
+        if not grp or self.store.is_pending(chat, grp):
+            return  # hali yozilmagan bo'lsa yangi izoh o'zi olinadi
+        people = self.store.passports(chat, grp)
+        cap = parse_caption(text, config.OPERATORS)
+        fields = {f: getattr(cap, f) for f in ("days", "price", "operator", "date") if getattr(cap, f) != ""}
+        if people and fields:
+            try:
+                n = await self.sheet_call(self.sheet.update, {p["key"]: fields for p in people})
+                await self.react(chat, mid, True)
+                await self.say(chat, mid, grp, f"✏️ Izoh o'zgardi, {n} ta qator yangilandi.")
+            except Exception:
+                log.exception("Izoh yangilanmadi")
+                await self.react(chat, mid, False)
+                await self.say(chat, mid, grp, "❌ Yangi izoh jadvalga yozilmadi. Qatorni qo'lda tuzating.")
+
+
+def topic_of(m: Message) -> int:
+    return (m.message_thread_id if m.is_topic_message else None) or 1  # 1 = General
+
+
+def allowed(m: Message) -> bool:
+    return m.chat.id in config.CHAT_IDS and (not config.TOPIC_IDS or topic_of(m) in config.TOPIC_IDS)
+
+
+@dp.message(Cmd("start"), F.chat.type == "private")
+async def cmd_start(m: Message):
+    await m.answer(f"Sizning raqamingiz: <code>{m.from_user.id}</code>\n"
+                   f".env ga yozing: <code>ADMIN_IDS={m.from_user.id}</code>")
+
+
+@dp.message(Cmd("id"))
+async def cmd_id(m: Message, bot: Bot):
+    """Javob guruhga emas, yozgan odamning shaxsiy chatiga boradi; buyruq guruhdan o'chiriladi."""
+    text = f"CHAT_IDS={m.chat.id}\nTOPIC_IDS={topic_of(m)}"
+    await hide(m)
+    try:
+        await bot.send_message(m.from_user.id, text)
+    except Exception:
+        log.warning("/id javobi (shaxsiy chatga yuborilmadi, botga /start bosing):\n%s", text)
+
+
+@dp.message(Cmd("qayta"), allowed)
+async def cmd_retry(m: Message, app: App | None, bot: Bot):
+    await hide(m)
+    if app:
+        await notify(bot, f"Qayta navbatga qo'yildi: {app.store.requeue_failed(m.chat.id)} ta")
+
+
+@dp.message(allowed, F.photo | F.document | F.text)
+async def on_message(m: Message, app: App | None):
+    if app is None:
+        return
+    text = m.text or m.caption or ""
+    if m.reply_to_message:
+        grp = app.store.group_of(m.chat.id, m.reply_to_message.message_id)
+        # Chek rasmi + "1100 tashladi" ham reply hisoblanadi
+        if grp and text and await app.reply(m, grp, text):
+            return
+    if m.photo:
+        file_id, is_pdf = m.photo[-1].file_id, False
+    elif m.document:
+        mime, name = m.document.mime_type or "", (m.document.file_name or "").lower()
+        is_pdf = mime == "application/pdf" or name.endswith(".pdf")
+        if not is_pdf and not mime.startswith("image/") and not name.endswith((".heic", ".jpg", ".jpeg", ".png")):
+            return
+        file_id = m.document.file_id
+        if (m.document.file_size or 0) > 20 * 1024 * 1024:
+            await app.react(m.chat.id, m.message_id, False)
+            await notify(app.bot, "⚠️ Fayl 20 MB dan katta, bot ololmadi.", m.chat.id, m.message_id)
+            return
+    else:
+        return
+    grp = f"a{m.media_group_id}" if m.media_group_id else f"m{m.message_id}"
+    app.store.enqueue(m.chat.id, m.message_id, grp, topic_of(m), file_id, is_pdf, text,
+                      m.date.astimezone(config.TZ).strftime("%d.%m.%Y"))
+
+
+@dp.edited_message(allowed, F.caption)
+async def on_edit(m: Message, app: App | None):
+    if app:
+        await app.caption_edited(m.chat.id, m.message_id, m.caption)
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not config.BOT_TOKEN:
+        raise SystemExit(".env faylida BOT_TOKEN yo'q")
+    bot = Bot(config.BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    app = task = None
+    if lack := config.missing():
+        log.warning("Sozlanmagan: %s. Hozircha faqat /id buyrug'i ishlaydi.", ", ".join(lack))
+    else:
+        try:
+            sheet = await asyncio.to_thread(Sheet, config.GOOGLE_CREDENTIALS, config.SPREADSHEET_ID,
+                                            config.SHEET_NAME, config.HEADER_ROW)
+            await asyncio.to_thread(sheet._load)  # ruxsat va sarlavhalarni darhol tekshiradi
+        except Exception as e:
+            await bot.session.close()
+            raise SystemExit("❌ " + explain(e) + "\nTekshirish uchun: python tekshir.py")
+        app = App(bot, Store(config.DB_PATH), sheet, Reader())
+        task = asyncio.create_task(app.worker())
+        log.info("Bot ishga tushdi")
+    await dp.start_polling(bot, app=app, allowed_updates=["message", "edited_message"])
+    if task:
+        task.cancel()
