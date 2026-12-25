@@ -89,6 +89,10 @@ def test_fill_step_by_step(monkeypatch):
         assert cell(1, "Operator") == "Sardor"
         assert await app.reply(msg(25), "m10", "operator: Malika") and cell(1, "Operator") == "Malika"
         assert app.bot.reacts[(-1, 20)] == config.OK_REACTION and (-1, 23) not in app.bot.reacts
+        # Eski pasportga reply qilib tashlangan yangi pasport rasmi to'ldirish emas, pasport bo'lib o'qiladi
+        photo = NS(chat=NS(id=-1), message_id=26, photo=[NS(file_id="x")], document=None)
+        assert not await app.reply(photo, "m10", "7 kunlik 1500 Ziyoda")
+        assert cell(1, "Operator") == "Malika"
     asyncio.run(go())
 
 

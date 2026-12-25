@@ -175,7 +175,9 @@ class App:
         """True = bu buyruq edi (bajarildi yoki javob berildi)."""
         chat, mid = m.chat.id, m.message_id
         cmd = parse_command(text)
-        details = cmd is None and bool(self.fill_fields(chat, grp, text))
+        # Rasm/fayl hech qachon "keyin to'ldirish" emas: reply qilib tashlangan yangi pasport yutilib ketmasin
+        media = getattr(m, "photo", None) or getattr(m, "document", None)
+        details = cmd is None and not media and bool(self.fill_fields(chat, grp, text))
         if cmd is None and not details:
             return False
         if self.store.is_done(chat, mid):
