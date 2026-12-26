@@ -6,7 +6,7 @@ import metatravel.bot as B
 from metatravel import config, passport
 from metatravel.parser import *
 from metatravel.passport import mrz_agrees, to_rows, parse_mrz
-from metatravel.sheets import Sheet, explain
+from metatravel.sheets import Book, Sheet, explain, tab_name
 from metatravel.store import Store
 
 OPS = ["Jasmin Akmalova", "Ziyoda", "Diyorlik Chorayev"]
@@ -174,8 +174,24 @@ class FakeWS:
                 row = self.g[r - 1]; row += [""] * (c + j - len(row)); row[c + j - 1] = v
 
 
-def make(ws, people):
-    s = Sheet.__new__(Sheet); s.ws, s.header_row = ws, 1
+class FakeBook:
+    """Jadval fayli: varaqlar nomi bo'yicha, yangisi oxiriga qo'shiladi."""
+    def __init__(self, tabs=None): self.tabs = dict(tabs or {})
+    def worksheet(self, name):
+        import gspread
+        if name not in self.tabs: raise gspread.WorksheetNotFound(name)
+        return self.tabs[name]
+    def add_worksheet(self, name, rows, cols):
+        self.tabs[name] = FakeWS([], rows, cols); return self.tabs[name]
+
+
+def book(tabs, fixed="", by="day"):
+    b = Book.__new__(Book); b.book, b.fixed, b.header_row, b.by, b.tabs = FakeBook(tabs), fixed, 1, by, {}
+    return b
+
+
+def make(ws, people, s=None):
+    s = s or book({"T": ws}, fixed="T")
     said = []
     class TG:
         n = 1000
@@ -251,7 +267,7 @@ def test_flow(monkeypatch):
 def test_empty_sheet():
     ws = FakeWS([], 5, 4)
     app, *_ = make(ws, {})
-    app.sheet.append([{"id": str(i), "name": f"=N{i}", "days": "7"} for i in range(9)])
+    app.sheet.tab("").append([{"id": str(i), "name": f"=N{i}", "days": "7"} for i in range(9)])
     assert ws.g[0][:3] == ["Sana", "Ism familiya", "Necha kunlik"] and len(ws.g) == 10
     assert ws.styled == {0} and ws.frozen == 1 and not ws.red  # bo'sh jadvalda sarlavha bezatiladi
 
@@ -261,6 +277,29 @@ def test_existing_sheet_not_restyled():
     s = Sheet.__new__(Sheet); s.ws, s.header_row = ws, 1
     s._load()
     assert not ws.styled and not ws.frozen and "BOT_ID" in ws.g[0]  # tayyor jadvalga tegilmaydi
+
+
+def test_tab_per_day(monkeypatch):
+    """Har sana o'z varag'iga: varaq yo'q bo'lsa ochiladi, reply o'sha sanadagi varaqqa yoziladi."""
+    monkeypatch.setattr(config, "OPERATORS", OPS); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    old = FakeWS([["Ism", "Narxi"]], 5, 4)                     # 25-dekabr varag'i allaqachon bor
+    b = book({"Sheet1": FakeWS(), "25.12.2026": old})
+    app, said, _ = make(None, {"a": ["KARIMOV ANVAR"], "b": ["ALIYEV SARDOR"]}, b)
+    async def go():
+        app.store.enqueue(-1, 10, "m10", 1, "a", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0)
+        app.store.enqueue(-1, 20, "m20", 1, "b", 0, "10 kunlik 1500 Ziyoda", "26.12.2026", 0)
+        for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+        assert list(b.book.tabs) == ["Sheet1", "25.12.2026", "26.12.2026"]   # yangisi pastga qo'shildi
+        new = b.book.tabs["26.12.2026"]
+        assert col(old, "Ism") == ["KARIMOV ANVAR"] and col(new, "Ism familiya") == ["ALIYEV SARDOR"]
+        assert new.styled == {0} and not old.styled and "varaq: 26.12.2026" in said[-1]
+        assert await app.reply(NS(chat=NS(id=-1), message_id=11), "m10", "otkaz")
+        assert col(old, "Holat") == ["Otkaz"] and col(new, "Holat") == [""]
+        del b.book.tabs["26.12.2026"]; new.fail = 9             # kimdir varaqni o'chirib yubordi
+        assert await app.reply(NS(chat=NS(id=-1), message_id=21), "m20", "otkaz")
+        assert "❌" in said[-1] and "26.12.2026" not in b.tabs    # keyingi safar qayta ochiladi
+    asyncio.run(go())
+    assert tab_name("26.12.2026", "month") == "Dekabr 2026" and tab_name("05.01.2027") == "05.01.2027"
 
 
 def test_spreadsheet_id_from_url():

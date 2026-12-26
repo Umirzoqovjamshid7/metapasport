@@ -90,6 +90,11 @@ class Store:
                       "SELECT grp FROM links WHERE chat=? AND msg=?", chat, msg, chat, msg)
         return r[0][0] if r else None
 
+    def day_of(self, chat, grp) -> str:
+        """Pasport guruhga tashlangan sana: shu sanadagi varaqqa yoziladi."""
+        r = self._all("SELECT day FROM messages WHERE chat=? AND grp=? ORDER BY msg LIMIT 1", chat, grp)
+        return r[0][0] if r else ""
+
     def is_pending(self, chat, grp) -> bool:
         return bool(self._all("SELECT 1 FROM messages WHERE chat=? AND grp=? AND state='pending'", chat, grp))
 

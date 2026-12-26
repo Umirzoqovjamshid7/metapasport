@@ -75,14 +75,21 @@ def main():
     if not config.SPREADSHEET_ID:
         bad("SPREADSHEET_ID bo'sh", "Jadval havolasini to'liq nusxalab .env ga qo'ying")
         return
-    from metatravel.sheets import Sheet, explain
+    from metatravel.sheets import Book, explain
     try:
-        s = Sheet(str(cred), config.SPREADSHEET_ID, config.SHEET_NAME, config.HEADER_ROW)
-        cols, vals = s._load()
-        ok(f"Jadval ochildi: \"{s.ws.spreadsheet.title}\" > varaq \"{s.ws.title}\"")
-        head = vals[config.HEADER_ROW - 1] if len(vals) >= config.HEADER_ROW else []
-        ok(f"Ustunlar topildi: {len(cols)} ta" + (f" ({', '.join(str(h) for h in head if h)})" if head else ""))
-        ok(f"Mavjud qatorlar: {max(0, len(vals) - config.HEADER_ROW)} ta")
+        b = Book(str(cred), config.SPREADSHEET_ID, config.SHEET_NAME, config.HEADER_ROW, config.SHEET_BY)
+        ok(f"Jadval ochildi: \"{b.book.title}\"")
+        tabs = [w.title for w in b.book.worksheets()]
+        ok(f"Varaqlar ({len(tabs)} ta): {', '.join(tabs)}")
+        if config.SHEET_NAME:
+            s = b.tab("")
+            cols, vals = s._load()
+            head = vals[config.HEADER_ROW - 1] if len(vals) >= config.HEADER_ROW else []
+            ok(f"\"{config.SHEET_NAME}\" varag'ida ustunlar: {len(cols)} ta"
+               + (f" ({', '.join(str(h) for h in head if h)})" if head else ""))
+        else:
+            ok("Har sana uchun alohida varaq yuritiladi" + (" (oylik)" if config.SHEET_BY == "month" else "")
+               + ": varaq yo'q bo'lsa bot pastga yangisini ochadi")
     except Exception as e:
         msg = explain(e)
         bad(msg, f"Jadvalda Share bosib, shu e-mailga Editor bering: {email}" if "ruxsat" in msg or "ulashilmagan" in msg else "")

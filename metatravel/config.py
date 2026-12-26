@@ -38,7 +38,9 @@ def sheet_id(s: str) -> str:
 
 
 SPREADSHEET_ID = sheet_id(os.getenv("SPREADSHEET_ID", ""))
-SHEET_NAME = os.getenv("SHEET_NAME", "").strip()  # bo'sh = birinchi varaq
+# Bo'sh = har sana uchun alohida varaq (yo'q bo'lsa bot o'zi ochadi). Nom yozilsa, hammasi shu bitta varaqqa
+SHEET_NAME = os.getenv("SHEET_NAME", "").strip()
+SHEET_BY = "month" if os.getenv("SHEET_BY", "").strip().lower() in ("month", "oy", "oylik") else "day"
 HEADER_ROW = int(os.getenv("HEADER_ROW", "").strip() or 1)
 GOOGLE_CREDENTIALS = _path("GOOGLE_CREDENTIALS", "credentials.json")
 

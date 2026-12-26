@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from datetime import datetime
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
@@ -13,7 +14,7 @@ from aiogram.types import Message, ReactionTypeEmoji
 from . import config
 from .parser import fill_fields, parse_caption, parse_command, pick_targets, split_money
 from .passport import BadFile, Reader
-from .sheets import Sheet, explain
+from .sheets import Book, explain
 from .store import Store
 
 log = logging.getLogger("metatravel")
@@ -56,9 +57,18 @@ class App:
         self.lock = asyncio.Lock()  # jadvalga navbat bilan yoziladi
         self.ocr = asyncio.Semaphore(4)
 
-    async def sheet_call(self, fn, *a):
+    async def sheet_call(self, chat, grp, method, *a):
+        """Pasport tashlangan sanadagi varaqda ishlaydi (varaq yo'q bo'lsa ochiladi)."""
+        day = self.store.day_of(chat, grp) or now_day()
+
+        def run():
+            try:
+                return getattr(self.sheet.tab(day), method)(*a)
+            except Exception:
+                self.sheet.forget(day)
+                raise
         async with self.lock:
-            return await asyncio.to_thread(fn, *a)
+            return await asyncio.to_thread(run)
 
     async def say(self, chat, reply_to, grp, text):
         """Guruhga hech narsa yozilmaydi (bot bilinmasin): xabar faqat adminlarga shaxsiy chatda boradi."""
@@ -132,7 +142,7 @@ class App:
                 new.append((key, m["msg"], p["name"]))
         if rows:
             try:
-                await self.sheet_call(self.sheet.append, rows)
+                await self.sheet_call(chat, grp, "append", rows)
             except Exception as e:
                 for m, _ in ready:
                     await self.failed(m, e)
@@ -157,7 +167,8 @@ class App:
 
     def report(self, chat, grp, rows):
         nums = {p["key"]: i for i, p in enumerate(self.store.passports(chat, grp), 1)}
-        out = [f"✅ Jadvalga yozildi: {len(rows)} ta"]
+        tab = self.sheet.name(self.store.day_of(chat, grp) or now_day())
+        out = [f"✅ Jadvalga yozildi: {len(rows)} ta (varaq: {escape(tab)})"]
         for r in rows:
             out.append(f"№{nums[r['id']]} {escape(r['name'])}" + (" ⚠️ ismni tekshiring" if r["note"] else ""))
         r = rows[0]
@@ -218,16 +229,16 @@ class App:
             keys = [keys[i] for i in t.idx]
             if cmd.kind == "pay":
                 split = (lambda n: [cmd.money] * n) if cmd.each or cmd.fix else (lambda n: split_money(cmd.money, n))
-                res = await self.sheet_call(self.sheet.pay, keys, split, t.explicit, cmd.fix)
+                res = await self.sheet_call(chat, grp, "pay", keys, split, t.explicit, cmd.fix)
                 head, lines = "💰 To'lov yozildi", [(k, f": {v}") for k, v in res]
                 if len(res) > 1 and not cmd.each and not cmd.fix:
                     head += f" (summa {len(res)} kishiga teng bo'lindi)"
             elif cmd.kind == "restore":
                 head, lines = "↩️ Otkaz bekor qilindi", [(k, "") for k in
-                                                        await self.sheet_call(self.sheet.restore, keys)]
+                                                        await self.sheet_call(chat, grp, "restore", keys)]
             else:
                 head, lines = "🔴 Otkaz belgilandi", [(k, "") for k in
-                                                     await self.sheet_call(self.sheet.refuse, keys)]
+                                                     await self.sheet_call(chat, grp, "refuse", keys)]
         except Exception:
             log.exception("Reply bajarilmadi")
             await self.react(chat, mid, False)
@@ -254,7 +265,7 @@ class App:
 
     async def fill(self, chat, mid, grp, people, fields):
         """Operator keyin to'ldirdi: jadvalga yozamiz va eslab qolamiz (keyingi reply'lar uchun)."""
-        n = await self.sheet_call(self.sheet.update, {p["key"]: fields for p in people})
+        n = await self.sheet_call(chat, grp, "update", {p["key"]: fields for p in people})
         self.store.set_filled(chat, grp, fields)
         await self.say(chat, mid, grp, f"✏️ {n} ta qator to'ldirildi: " +
                        escape(" | ".join(str(v) for v in fields.values())))
@@ -268,13 +279,17 @@ class App:
         fields = {f: getattr(cap, f) for f in ("days", "price", "operator", "date") if getattr(cap, f) != ""}
         if people and fields:
             try:
-                n = await self.sheet_call(self.sheet.update, {p["key"]: fields for p in people})
+                n = await self.sheet_call(chat, grp, "update", {p["key"]: fields for p in people})
                 await self.react(chat, mid, True)
                 await self.say(chat, mid, grp, f"✏️ Izoh o'zgardi, {n} ta qator yangilandi.")
             except Exception:
                 log.exception("Izoh yangilanmadi")
                 await self.react(chat, mid, False)
                 await self.say(chat, mid, grp, "❌ Yangi izoh jadvalga yozilmadi. Qatorni qo'lda tuzating.")
+
+
+def now_day() -> str:
+    return datetime.now(config.TZ).strftime("%d.%m.%Y")
 
 
 def topic_of(m: Message) -> int:
@@ -354,9 +369,10 @@ async def main():
         log.warning("Sozlanmagan: %s. Hozircha faqat /id buyrug'i ishlaydi.", ", ".join(lack))
     else:
         try:
-            sheet = await asyncio.to_thread(Sheet, config.GOOGLE_CREDENTIALS, config.SPREADSHEET_ID,
-                                            config.SHEET_NAME, config.HEADER_ROW)
-            await asyncio.to_thread(sheet._load)  # ruxsat va sarlavhalarni darhol tekshiradi
+            sheet = await asyncio.to_thread(Book, config.GOOGLE_CREDENTIALS, config.SPREADSHEET_ID,
+                                            config.SHEET_NAME, config.HEADER_ROW, config.SHEET_BY)
+            if config.SHEET_NAME:  # ruxsat va sarlavhalarni darhol tekshiradi
+                await asyncio.to_thread(lambda: sheet.tab("")._load())
         except Exception as e:
             await bot.session.close()
             raise SystemExit("❌ " + explain(e) + "\nTekshirish uchun: python tekshir.py")

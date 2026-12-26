@@ -42,12 +42,52 @@ def explain(e: Exception) -> str:
     return f"Google Sheets xatosi: {type(e).__name__}: {text[:300]}"
 
 
-class Sheet:
-    def __init__(self, credentials: str, spreadsheet_id: str, sheet_name: str = "", header_row: int = 1):
+MONTHS = ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun", "Iyul", "Avgust",
+          "Sentabr", "Oktabr", "Noyabr", "Dekabr"]
+
+
+def tab_name(day: str, by: str = "day") -> str:
+    """'26.12.2026' -> varaq nomi: kunlik '26.12.2026', oylik 'Dekabr 2026'."""
+    if by == "month":
+        _, m, y = day.split(".")
+        return f"{MONTHS[int(m) - 1]} {y}"
+    return day
+
+
+class Book:
+    """Bitta umumiy jadval fayli. Har sana (yoki oy) uchun alohida varaq, yo'q bo'lsa pastga yangisi ochiladi."""
+
+    def __init__(self, credentials: str, spreadsheet_id: str, sheet_name: str = "", header_row: int = 1,
+                 by: str = "day"):
         gc = gspread.service_account(credentials, http_client=gspread.BackOffHTTPClient)
-        book = gc.open_by_key(spreadsheet_id)
-        self.ws = book.worksheet(sheet_name) if sheet_name else book.sheet1
-        self.header_row = header_row
+        self.book = gc.open_by_key(spreadsheet_id)
+        self.fixed, self.header_row, self.by, self.tabs = sheet_name, header_row, by, {}
+
+    def name(self, day: str) -> str:
+        return self.fixed or tab_name(day, self.by)
+
+    def tab(self, day: str) -> "Sheet":
+        name = self.name(day)
+        if name not in self.tabs:
+            try:
+                ws = self.book.worksheet(name)
+            except gspread.WorksheetNotFound:
+                if self.fixed:
+                    raise
+                ws = self.book.add_worksheet(name, rows=200, cols=len(COLUMNS))
+            self.tabs[name] = Sheet(ws, self.header_row)
+        return self.tabs[name]
+
+    def forget(self, day: str):
+        """Xatodan keyin varaq qayta qidiriladi (uni kimdir o'chirgan yoki nomini o'zgartirgan bo'lishi mumkin)."""
+        self.tabs.pop(self.name(day), None)
+
+
+class Sheet:
+    """Bitta varaq."""
+
+    def __init__(self, ws, header_row: int = 1):
+        self.ws, self.header_row = ws, header_row
 
     # -- ichki
     def _load(self):

@@ -49,7 +49,12 @@ Bot jadvalga o'zining "robot" akkaunti (Service Account) orqali yozadi. Bir mart
 
 Tekshirish: `venv\Scripts\python tekshir.py`. U nima yetishmayotganini va nima qilishni aytadi.
 
-Jadval bo'sh bo'lsa, bot sarlavhalarni o'zi yozadi (qalin, rangli, qotirilgan qator). Tayyor jadvalingiz bo'lsa, ustunlarni nomidan topadi
+**Varaqlar sana bo'yicha.** Hamma narsa bitta jadval faylida. Pasport guruhga qaysi kuni tashlangan bo'lsa,
+o'sha sana nomli varaqqa yoziladi (`26.12.2026`). Bunday varaq yo'q bo'lsa, bot pastga yangisini ochadi.
+Otkaz, to'lov va keyin to'ldirish ham pasport turgan varaqqa yoziladi. Varaqlarni oy bo'yicha qilish uchun
+`.env` ga `SHEET_BY=month` yozing (`Dekabr 2026`). Hammasini bitta varaqqa yozish uchun `SHEET_NAME=` ga uning nomini yozing.
+
+Varaq bo'sh bo'lsa, bot sarlavhalarni o'zi yozadi (qalin, rangli, qotirilgan qator). Tayyor jadvalingiz bo'lsa, ustunlarni nomidan topadi
 (Ism, Narxi, Operator, Pul tashladi ...), yetishmaganini o'ng tomonga qo'shadi. Yashirin `BOT_ID` ustunini o'chirmang:
 bot qatorni shu orqali topadi. Qatorlarni saralash, joyini almashtirish mumkin.
 
