@@ -69,6 +69,20 @@ bot qatorni shu orqali topadi. Qatorlarni saralash, joyini almashtirish mumkin.
 3. Guruhning kerakli topikida `/id` deb yozing: bot bu xabarni darhol o'chiradi, raqamlarni shaxsiy chatga yuboradi.
    Ularni `CHAT_IDS` / `TOPIC_IDS` ga yozib, botni qayta yoqing.
 
+**Qo'shimcha sozlamalar.** Odatda kerak emas: `.env` da bo'lmasa, quyidagi standart qiymat ishlatiladi.
+Biror narsani o'zgartirish kerak bo'lsa, o'sha qatorni `.env` ga qo'shing.
+
+| Kalit | Standart | Nima qiladi |
+|---|---|---|
+| `SHEET_BY` | `day` | `month` = har oyga bitta varaq (`Dekabr 2026`) |
+| `SHEET_NAME` | bo'sh | nom yozilsa, hammasi shu bitta varaqqa yoziladi |
+| `OK_REACTION` / `FAIL_REACTION` | 👍 / 👎 | reaksiya belgilari (✅ ❌ ni Telegram ruxsat bermaydi). Bo'sh = reaksiya yo'q |
+| `TESSERACT_CMD` | avtomatik | tesseract.exe boshqa joyga o'rnatilgan bo'lsa, uning yo'li |
+| `HEADER_ROW` | `1` | sarlavhalar turgan qator |
+| `GOOGLE_CREDENTIALS` | `credentials.json` | Google kalit fayli |
+| `TIMEZONE` | `Asia/Tashkent` | sana shu vaqt bo'yicha olinadi |
+| `DB_PATH` | `data/bot.db` | bot bazasi |
+
 ## 5. Ishga tushirish
 Docker bilan:
 
