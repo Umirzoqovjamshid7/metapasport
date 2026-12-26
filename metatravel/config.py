@@ -23,7 +23,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", "").strip()  # bo'sh = avtomatik topiladi
 
 CHAT_IDS = _int_set("CHAT_IDS")
-TOPIC_IDS = _int_set("TOPIC_IDS")  # bo'sh = guruhdagi hamma topiklar
+TOPIC_IDS = _int_set("TOPIC_IDS")  # pasport topiklari. Bo'sh = guruhdagi hamma topiklar
+# Zaklad topigi: pasport "1100 tashladi" izohi bilan qayta tashlanadi, bot ismni topib to'lovni yozadi
+PAY_TOPIC_IDS = _int_set("PAY_TOPIC_IDS")
 # Guruhdagi xabarga qo'yiladigan reaksiya. Telegram botlarga faqat o'z ro'yxatidagi emojilarni ruxsat beradi
 # (✅ va ❌ yo'q): 👍 👎 👌 🔥 💯 🏆 🤝 😢 💔 ... Bo'sh = reaksiya qo'yilmaydi
 OK_REACTION = os.getenv("OK_REACTION", "👍").strip()

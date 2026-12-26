@@ -23,15 +23,18 @@ class Store:
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(_SQL)
+        # kind: 'passport' = yangi pasport, 'pay' = zaklad topigida to'lov bilan qayta tashlangan pasport
+        if "kind" not in {r[1] for r in self._all("PRAGMA table_info(messages)")}:
+            self.db.execute("ALTER TABLE messages ADD COLUMN kind TEXT DEFAULT 'passport'")
 
     def _all(self, q, *a):
         return self.db.execute(q, a).fetchall()
 
-    def enqueue(self, chat, msg, grp, thread, file_id, is_pdf, caption, day, delay=3.0):
+    def enqueue(self, chat, msg, grp, thread, file_id, is_pdf, caption, day, delay=3.0, kind="passport"):
         cur = self.db.execute(
-            "INSERT OR IGNORE INTO messages(chat,msg,grp,thread,file_id,is_pdf,caption,day,next_try)"
-            " VALUES(?,?,?,?,?,?,?,?,?)",
-            (chat, msg, grp, thread, file_id, is_pdf, caption, day, time.time() + delay))
+            "INSERT OR IGNORE INTO messages(chat,msg,grp,thread,file_id,is_pdf,caption,day,next_try,kind)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (chat, msg, grp, thread, file_id, is_pdf, caption, day, time.time() + delay, kind))
         if cur.rowcount:  # albom to'liq kelishini kutamiz
             self.db.execute("UPDATE messages SET next_try=? WHERE chat=? AND grp=? AND state='pending'"
                             " AND attempts=0", (time.time() + delay, chat, grp))
@@ -63,6 +66,11 @@ class Store:
         return self.db.execute("UPDATE messages SET state='pending', attempts=0, next_try=? "
                                "WHERE state='failed' AND chat=?", (time.time(), chat)).rowcount
 
+    def group_results(self, chat, grp):
+        """Albomning o'qib bo'lingan barcha xabarlari (yozilganlari ham)."""
+        return self._all("SELECT msg, result FROM messages WHERE chat=? AND grp=? AND result IS NOT NULL "
+                         "ORDER BY msg", chat, grp)
+
     def captions(self, chat, grp) -> list[str]:
         rows = self._all("SELECT caption FROM messages WHERE chat=? AND grp=? AND caption<>'' ORDER BY msg", chat, grp)
         return list(dict.fromkeys(r[0] for r in rows))
@@ -80,6 +88,10 @@ class Store:
 
     def passports(self, chat, grp):
         return self._all("SELECT * FROM passports WHERE chat=? AND grp=? ORDER BY rowid", chat, grp)
+
+    def all_passports(self, chat):
+        """Guruhdagi barcha yozilgan pasportlar, eng yangisi oxirida."""
+        return self._all("SELECT * FROM passports WHERE chat=? ORDER BY rowid", chat)
 
     def link(self, chat, msg, grp):
         """Botning o'z javobiga ham reply qilish mumkin."""

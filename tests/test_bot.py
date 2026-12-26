@@ -302,6 +302,50 @@ def test_tab_per_day(monkeypatch):
     assert tab_name("26.12.2026", "month") == "Dekabr 2026" and tab_name("05.01.2027") == "05.01.2027"
 
 
+def test_zaklad(monkeypatch):
+    """Zaklad topigi: pasport "1100 tashladi" bilan qayta tashlanadi, bot ismni topib to'lovni yozadi."""
+    monkeypatch.setattr(config, "OPERATORS", OPS); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    monkeypatch.setattr(B, "RETRY", [0, 0])
+    b = book({})
+    app, said, _ = make(None, {"a": ["KARIMOV ANVAR"], "b": ["ALIYEV SARDOR"], "c": ["TOSHEVA LOLA"],
+                               "a2": ["KARIMOV ANVAP"], "x": ["BEGONA ODAM"], "chek": []}, b)
+    pay = lambda t: col(b.book.tabs[t], "Pul tashladi")
+    async def tick():
+        for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+    async def go():
+        app.store.enqueue(-1, 10, "m10", 1, "a", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0)
+        app.store.enqueue(-1, 11, "m11", 1, "b", 0, "7 kunlik 1100 Ziyoda", "26.12.2026", 0)
+        app.store.enqueue(-1, 12, "m12", 1, "c", 0, "7 kunlik 1100 Ziyoda", "26.12.2026", 0)
+        await tick()
+        z = lambda i, f, cap, grp=None: app.store.enqueue(-1, i, grp or f"m{i}", 2, f, 0, cap, "27.12.2026", 0,
+                                                          kind="pay")
+        z(20, "b", "1100 tashladi"); await tick()
+        assert pay("26.12.2026") == [1100, ""] and app.bot.reacts[(-1, 20)] == config.OK_REACTION
+        assert "Zaklad yozildi" in said[-1] and "ALIYEV SARDOR: 1100" in said[-1]
+        assert "27.12.2026" not in b.book.tabs                   # zaklad sanasi uchun varaq ochilmaydi
+        z(21, "a2", "500$ tashladi"); await tick()                # OCR bir harfni adashtirdi
+        assert pay("25.12.2026") == [500]
+        z(22, "x", "1100 tashladi"); await tick()
+        assert app.bot.reacts[(-1, 22)] == config.FAIL_REACTION and "BEGONA ODAM jadvalda topilmadi" in said[-1]
+        z(23, "c", "rahmat"); await tick()
+        assert app.bot.reacts[(-1, 23)] == config.FAIL_REACTION and "summa topilmadi" in said[-1]
+        z(24, "chek", "1100 tashladi"); await tick()
+        assert app.bot.reacts[(-1, 24)] == config.FAIL_REACTION and "pasport o'qilmadi" in said[-1]
+        # Albom: 2 pasport, 2200 ikkiga bo'linadi; Sheets xatosida qayta urinish ikki marta yozmaydi
+        b.book.tabs["26.12.2026"].fail = 1
+        z(30, "b", "2200 tashladi", "a5"); z(31, "c", "", "a5"); await tick()
+        assert pay("26.12.2026") == [1100, 1100] and app.store.is_pending(-1, "a5")  # Sardornikida xato
+        await tick()
+        assert pay("26.12.2026") == [2200, 1100] and not app.store.is_pending(-1, "a5")
+        await tick(); assert pay("26.12.2026") == [2200, 1100]
+    asyncio.run(go())
+    rows = [{"name": "KARIMOV ANVAR", "k": 1}, {"name": "KARIMOV AKBAR", "k": 2}, {"name": "KARIMOV ANVAR BEK", "k": 3}]
+    assert B.match_name("KARIMOV ANVAR", rows)["k"] == 1
+    assert B.match_name("ANVAR BEK KARIMOV", rows)["k"] == 3
+    assert B.match_name("KARIMOV AKBAP", rows)["k"] == 2
+    assert B.match_name("KARIMOVA MALIKA", rows) is None and B.match_name("", rows) is None
+
+
 def test_spreadsheet_id_from_url():
     assert config.sheet_id("https://docs.google.com/spreadsheets/d/1AbC-d_9/edit#gid=0") == "1AbC-d_9"
     assert config.sheet_id(" 1AbC-d_9 ") == "1AbC-d_9"
@@ -327,6 +371,7 @@ def test_telegram_dispatch(monkeypatch):
     from aiogram import Bot
     from aiogram.types import Update
     monkeypatch.setattr(config, "CHAT_IDS", {-100}); monkeypatch.setattr(config, "TOPIC_IDS", {7})
+    monkeypatch.setattr(config, "PAY_TOPIC_IDS", {9})
     monkeypatch.setattr(config, "OPERATORS", OPS); monkeypatch.setattr(config, "ADMIN_IDS", {999})
     sent = []
     async def call(self, method, request_timeout=None):
@@ -353,6 +398,11 @@ def test_telegram_dispatch(monkeypatch):
         await feed(upd(4, reply=2, text="Anvar otkaz")); assert ws.red == {1}
         await feed(upd(5, reply=1, photo=ph("chek"), caption="№2 1100 tashladi"))
         assert ws.g[2][ws.g[0].index("Pul tashladi")] == 1100 and not app.store.due()
+        # Zaklad topigi (9): pasport qayta tashlanadi, reply bo'lsa ham to'lov ism bo'yicha topiladi
+        await feed(upd(9, topic=9, reply=2, photo=ph("p1"), caption="1100 tashladi"))
+        app.store.db.execute("UPDATE messages SET next_try=0")
+        for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+        assert ws.g[1][ws.g[0].index("Pul tashladi")] == 1100 and len(ws.g) == 3
         # /id: buyruq guruhdan o'chiriladi, javob yozgan odamga shaxsiy chatda boradi
         await feed(upd(6, text="/id"))
         assert type(sent[-2]).__name__ == "DeleteMessage" and sent[-2].message_id == 6

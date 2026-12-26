@@ -50,6 +50,11 @@ def main():
             bad(f"Token ishlamadi: {e}", "@BotFather dan tokenni qayta nusxalang")
     (ok if config.CHAT_IDS else bad)(f"CHAT_IDS = {config.CHAT_IDS or 'bo`sh'}",
                                      *([] if config.CHAT_IDS else ["Guruh topikida /id yozing, javob shaxsiy chatga keladi"]))
+    ok(f"Pasport topigi: {', '.join(map(str, config.TOPIC_IDS)) or 'hamma topiklar'}")
+    if config.PAY_TOPIC_IDS:
+        ok(f"Zaklad topigi: {', '.join(map(str, config.PAY_TOPIC_IDS))}")
+    else:
+        print("  ➖ Zaklad topigi sozlanmagan (PAY_TOPIC_IDS). Kerak bo'lsa, o'sha topikda /id yozing")
     (ok if config.ADMIN_IDS else bad)(f"ADMIN_IDS = {config.ADMIN_IDS or 'bo`sh'}",
                                       *([] if config.ADMIN_IDS else ["Botga shaxsiy chatda /start bosing"]))
 

@@ -2,7 +2,9 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime
+from difflib import SequenceMatcher
 from html import escape
 
 from aiogram import Bot, Dispatcher, F
@@ -124,6 +126,8 @@ class App:
                            "❌ Bu pasport jadvalga yozilmadi. Muammo tuzatilgach /qayta deb yozing.")
 
     async def process(self, chat, grp, msgs):
+        if msgs[0]["kind"] == "pay":
+            return await self.process_pay(chat, grp, msgs)
         results = await asyncio.gather(*(self.read_one(m) for m in msgs))
         ready = [(m, r) for m, r in zip(msgs, results) if r is not None]
         if not ready:
@@ -164,6 +168,61 @@ class App:
             await self.say(chat, msgs[0]["msg"], grp, text)
         elif has_caption:
             await self.say(chat, msgs[0]["msg"], grp, "⚠️ Bu rasmda pasport topilmadi, jadvalga yozilmadi.")
+
+    async def process_pay(self, chat, grp, msgs):
+        """Zaklad topigi: qayta tashlangan pasportdan ismni o'qib, jadvaldagi o'sha odamga to'lov yoziladi."""
+        results = await asyncio.gather(*(self.read_one(m) for m in msgs))
+        ready = [(m, r) for m, r in zip(msgs, results) if r is not None]
+        if not ready:
+            return
+        cmd = parse_command("\n".join(self.store.captions(chat, grp)))
+        if not cmd or cmd.kind != "pay" or not cmd.money:
+            for m, _ in ready:
+                self.store.finish(chat, m["msg"])
+                await self.react(chat, m["msg"], False)
+            await self.say(chat, msgs[0]["msg"], grp, "⚠️ Zaklad: izohda summa topilmadi (masalan: 1100 tashladi).")
+            return
+        known = self.store.all_passports(chat)
+        # Summa butun albom bo'yicha bo'linadi: qayta urinishda ham har kimga o'z ulushi tushadi
+        everyone = [(r["msg"], i) for r in self.store.group_results(chat, grp)
+                    for i, p in enumerate(json.loads(r["result"])) if match_name(p["name"], known)]
+        n = len(everyone)
+        parts = [cmd.money] * n if cmd.each or cmd.fix else split_money(cmd.money, n) if n else []
+        share = dict(zip(everyone, parts))
+        found, lost = [], []  # found: (xabar, pasport qatori, summa)
+        for m, people in ready:
+            if not people:
+                lost.append((m, "pasport o'qilmadi"))
+            for i, p in enumerate(people):
+                row = match_name(p["name"], known)
+                (found.append((m, row, share[(m["msg"], i)])) if row
+                 else lost.append((m, f"{p['name']} jadvalda topilmadi")))
+        out, paid, errors = [], set(), {}
+        for m, row, part in found:
+            try:
+                res = await self.sheet_call(chat, row["grp"], "pay", [row["key"]], lambda _n, x=part: [x],
+                                            True, cmd.fix)
+            except Exception as e:
+                errors[m["msg"]] = (m, e)
+                continue
+            if res:
+                out.append(f"{escape(row['name'])}: {escape(str(res[0][1]))}")
+                paid.add(m["msg"])
+            else:
+                lost.append((m, f"{row['name']} qatori jadvaldan o'chirilgan"))
+        for m, e in errors.values():
+            await self.failed(m, e)  # Sheets xatosi: keyinroq qayta uriniladi
+        bad = {m["msg"] for m, _ in lost}
+        for m, _ in ready:
+            if m["msg"] not in errors:
+                self.store.finish(chat, m["msg"])
+                await self.react(chat, m["msg"], m["msg"] in paid and m["msg"] not in bad)
+        text = ("💰 Zaklad yozildi" + (f" (summa {n} kishiga teng bo'lindi)" if n > 1 and not cmd.each
+                                      and not cmd.fix else "") + "\n" + "\n".join(out)) if out else ""
+        if lost:
+            text += ("\n" if text else "") + "⚠️ Zaklad yozilmadi: " + "; ".join(escape(t, quote=False) for _, t in lost)
+        if text:
+            await self.say(chat, msgs[0]["msg"], grp, text)
 
     def report(self, chat, grp, rows):
         nums = {p["key"]: i for i, p in enumerate(self.store.passports(chat, grp), 1)}
@@ -288,6 +347,27 @@ class App:
                 await self.say(chat, mid, grp, "❌ Yangi izoh jadvalga yozilmadi. Qatorni qo'lda tuzating.")
 
 
+def _key(name: str) -> str:
+    return " ".join(sorted(re.sub(r"[^A-Z ]", " ", name.upper()).split()))
+
+
+def match_name(name: str, rows):
+    """Pasportdan o'qilgan ismga mos yozilgan pasport. OCR bir-ikki harfni adashtirishi mumkin.
+    Bir xil ism bir necha marta bo'lsa, eng oxirgi tashlangani olinadi."""
+    want, best, score = _key(name), None, 0.0
+    if not want:
+        return None
+    for r in rows:
+        have = _key(r["name"])
+        a, b = set(want.split()), set(have.split())
+        # ikkinchi ism tushib qolgan bo'lsa ham (KARIMOV ANVAR = KARIMOV ANVAR BEK)
+        s = (1.0 if want == have else 0.95 if min(len(a), len(b)) >= 2 and (a <= b or b <= a)
+             else SequenceMatcher(None, want, have).ratio())
+        if s >= score:
+            best, score = r, s
+    return best if score >= 0.88 else None
+
+
 def now_day() -> str:
     return datetime.now(config.TZ).strftime("%d.%m.%Y")
 
@@ -297,7 +377,12 @@ def topic_of(m: Message) -> int:
 
 
 def allowed(m: Message) -> bool:
-    return m.chat.id in config.CHAT_IDS and (not config.TOPIC_IDS or topic_of(m) in config.TOPIC_IDS)
+    return m.chat.id in config.CHAT_IDS and (not config.TOPIC_IDS or topic_of(m) in config.TOPIC_IDS
+                                              or topic_of(m) in config.PAY_TOPIC_IDS)
+
+
+def is_pay_topic(m: Message) -> bool:
+    return topic_of(m) in config.PAY_TOPIC_IDS
 
 
 @dp.message(Cmd("start"), F.chat.type == "private")
@@ -309,7 +394,9 @@ async def cmd_start(m: Message):
 @dp.message(Cmd("id"))
 async def cmd_id(m: Message, bot: Bot):
     """Javob guruhga emas, yozgan odamning shaxsiy chatiga boradi; buyruq guruhdan o'chiriladi."""
-    text = f"CHAT_IDS={m.chat.id}\nTOPIC_IDS={topic_of(m)}"
+    t = topic_of(m)
+    text = (f"CHAT_IDS={m.chat.id}\nTOPIC_IDS={t}\n\n"
+            f"Bu Zaklad topigi bo'lsa, TOPIC_IDS o'rniga shuni yozing:\nPAY_TOPIC_IDS={t}")
     await hide(m)
     try:
         await bot.send_message(m.from_user.id, text)
@@ -329,7 +416,8 @@ async def on_message(m: Message, app: App | None):
     if app is None:
         return
     text = m.text or m.caption or ""
-    if m.reply_to_message:
+    pay = is_pay_topic(m)
+    if m.reply_to_message and not pay:
         grp = app.store.group_of(m.chat.id, m.reply_to_message.message_id)
         # Chek rasmi + "1100 tashladi" ham reply hisoblanadi
         if grp and text and await app.reply(m, grp, text):
@@ -350,7 +438,7 @@ async def on_message(m: Message, app: App | None):
         return
     grp = f"a{m.media_group_id}" if m.media_group_id else f"m{m.message_id}"
     app.store.enqueue(m.chat.id, m.message_id, grp, topic_of(m), file_id, is_pdf, text,
-                      m.date.astimezone(config.TZ).strftime("%d.%m.%Y"))
+                      m.date.astimezone(config.TZ).strftime("%d.%m.%Y"), kind="pay" if pay else "passport")
 
 
 @dp.edited_message(allowed, F.caption)

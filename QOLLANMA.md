@@ -66,8 +66,9 @@ bot qatorni shu orqali topadi. Qatorlarni saralash, joyini almashtirish mumkin.
 
 1. Faqat BOT_TOKEN ni yozib botni yoqing.
 2. Botga **shaxsiy chatda** `/start` bosing: u raqamingizni aytadi, uni `ADMIN_IDS` ga yozing.
-3. Guruhning kerakli topikida `/id` deb yozing: bot bu xabarni darhol o'chiradi, raqamlarni shaxsiy chatga yuboradi.
-   Ularni `CHAT_IDS` / `TOPIC_IDS` ga yozib, botni qayta yoqing.
+3. **Pasport** topigida `/id` deb yozing: bot bu xabarni darhol o'chiradi, raqamlarni shaxsiy chatga yuboradi.
+   Ularni `CHAT_IDS` / `TOPIC_IDS` ga yozing.
+4. **Zaklad** topigida ham `/id` yozing va kelgan topik raqamini `PAY_TOPIC_IDS` ga yozing. Botni qayta yoqing.
 
 **Qo'shimcha sozlamalar.** Odatda kerak emas: `.env` da bo'lmasa, quyidagi standart qiymat ishlatiladi.
 Biror narsani o'zgartirish kerak bo'lsa, o'sha qatorni `.env` ga qo'shing.
@@ -123,6 +124,13 @@ Keyin pasportga reply qiling (buyruq bajarilsa, unga ham 👍 qo'yiladi):
 | `yana 300 tashladi` | oldingi summaga qo'shiladi |
 | `№2 tuzat 900` | summa 900 ga almashtiriladi |
 | `7 kunlik 1100 Ziyoda` | izohsiz tashlangan pasportni to'ldiradi |
+
+**Zaklad topigi.** Pul tashlanganda pasportni Zaklad topigiga qayta tashlab, izohiga summani yozing:
+`1100 tashladi`. Bot pasportdan ismni o'qiydi va jadvaldan o'sha odamni topadi, odam qaysi sanadagi varaqda
+bo'lsa ham. Keyin uning "Pul tashladi" ustuniga summani yozadi. Albomda bir necha pasport bo'lsa, summa teng
+bo'linadi (`har biri 1100 tashladi` = har biriga 1100). `yana 300 tashladi` oldingi summaga qo'shadi.
+👍 = yozildi. 👎 = yozilmadi: ism jadvalda topilmadi, pasport o'qilmadi yoki izohda summa yo'q.
+Sababi adminga shaxsiy chatda boradi.
 
 Izohni tahrirlasangiz, jadval ham yangilanadi. To'lov reply'ini tahrirlash hisobga olinmaydi, `tuzat` ishlating.
 Xatodan keyin yozilmay qolganlarini qayta o'qitish: `/qayta` (guruhdan darhol o'chiriladi).
