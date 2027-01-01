@@ -13,6 +13,12 @@ CREATE TABLE IF NOT EXISTS passports(key TEXT PRIMARY KEY, chat INTEGER, grp TEX
 CREATE TABLE IF NOT EXISTS links(chat INTEGER, msg INTEGER, grp TEXT, PRIMARY KEY(chat, msg));
 CREATE TABLE IF NOT EXISTS done(chat INTEGER, msg INTEGER, PRIMARY KEY(chat, msg));
 CREATE TABLE IF NOT EXISTS filled(chat INTEGER, grp TEXT, field TEXT, value TEXT, PRIMARY KEY(chat, grp, field));
+CREATE TABLE IF NOT EXISTS actions(chat INTEGER, msg INTEGER, grp TEXT, text TEXT, kind TEXT, data TEXT,
+  PRIMARY KEY(chat, msg));
+CREATE TABLE IF NOT EXISTS payments(chat INTEGER, msg INTEGER, idx INTEGER, key TEXT, amount REAL, cur TEXT,
+  fix INTEGER DEFAULT 0, void INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS payments_msg ON payments(chat, msg);
+CREATE TABLE IF NOT EXISTS last_paid(key TEXT PRIMARY KEY, value TEXT);
 """
 
 
@@ -83,11 +89,24 @@ class Store:
         self.db.execute("UPDATE messages SET caption=? WHERE chat=? AND msg=?", (caption, chat, msg))
         return r[0]["grp"]
 
+    def message(self, chat, msg):
+        r = self._all("SELECT * FROM messages WHERE chat=? AND msg=?", chat, msg)
+        return r[0] if r else None
+
+    def reopen(self, chat, grp):
+        """Zaklad izohi edit qilindi: navbatchi qayta hisoblaydi (eski summa ayiriladi, ikki marta yozilmaydi)."""
+        self.db.execute("UPDATE messages SET state='pending', attempts=0, next_try=? WHERE chat=? AND grp=? "
+                        "AND state='done' AND result IS NOT NULL", (time.time(), chat, grp))
+
     def add_passport(self, key, chat, grp, msg, name):
         self.db.execute("INSERT OR IGNORE INTO passports VALUES(?,?,?,?,?)", (key, chat, grp, msg, name))
 
     def passports(self, chat, grp):
         return self._all("SELECT * FROM passports WHERE chat=? AND grp=? ORDER BY rowid", chat, grp)
+
+    def passport(self, key):
+        r = self._all("SELECT * FROM passports WHERE key=?", key)
+        return r[0] if r else None
 
     def all_passports(self, chat):
         """Guruhdagi barcha yozilgan pasportlar, eng yangisi oxirida."""
@@ -124,3 +143,48 @@ class Store:
 
     def mark_done(self, chat, msg):
         self.db.execute("INSERT OR IGNORE INTO done VALUES(?,?)", (chat, msg))
+
+    def unfill(self, chat, grp, field):
+        self.db.execute("DELETE FROM filled WHERE chat=? AND grp=? AND field=?", (chat, grp, field))
+
+    # -- xabar nima qilgani: edit qilinganda shuni bekor qilib, yangisi yoziladi
+    def action(self, chat, msg):
+        r = self._all("SELECT * FROM actions WHERE chat=? AND msg=?", chat, msg)
+        return r[0] if r else None
+
+    def set_action(self, chat, msg, grp, text, kind, data=None):
+        self.db.execute("INSERT OR REPLACE INTO actions VALUES(?,?,?,?,?,?)",
+                        (chat, msg, grp, text, kind, json.dumps(data)))
+        self.mark_done(chat, msg)
+
+    def forget_action(self, chat, msg):
+        self.db.execute("DELETE FROM actions WHERE chat=? AND msg=?", (chat, msg))
+        self.db.execute("DELETE FROM done WHERE chat=? AND msg=?", (chat, msg))
+
+    # -- to'lovlar: qaysi xabar kimga qancha yozgan
+    def payments(self, chat, msg, idx=None):
+        return [r for r in self._all("SELECT * FROM payments WHERE chat=? AND msg=? ORDER BY rowid", chat, msg)
+                if idx is None or r["idx"] == idx]
+
+    def last_paid(self, keys) -> dict:
+        """Bot 'Pul tashladi' katagiga oxirgi yozgan qiymat."""
+        rows = [r for k in keys for r in self._all("SELECT * FROM last_paid WHERE key=?", k)]
+        return {r["key"]: json.loads(r["value"]) for r in rows}
+
+    def record_pay(self, chat, msg, idx, res, over, fix):
+        """res: Sheet.pay natijasi. over: eski summalar bosib yozildi (tuzat), ularni endi ayirib bo'lmaydi."""
+        last = self.last_paid([r[0] for r in res])
+        self.db.execute("BEGIN")
+        try:
+            self.db.execute("DELETE FROM payments WHERE chat=? AND msg=? AND idx=?", (chat, msg, idx))
+            for key, new, m, old in res:
+                if (over and m) or (key in last and last[key] != old):  # tuzat yoki qo'lda o'zgartirilgan
+                    self.db.execute("UPDATE payments SET void=1 WHERE key=?", (key,))
+                if m:
+                    self.db.execute("INSERT INTO payments VALUES(?,?,?,?,?,?,?,0)",
+                                    (chat, msg, idx, key, m.amount, m.cur, int(fix)))
+                self.db.execute("INSERT OR REPLACE INTO last_paid VALUES(?,?)", (key, json.dumps(new)))
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            raise

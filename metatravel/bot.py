@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from html import escape
@@ -14,14 +15,17 @@ from aiogram.filters import Command as Cmd
 from aiogram.types import Message, ReactionTypeEmoji
 
 from . import config
-from .parser import fill_fields, parse_caption, parse_command, pick_targets, split_money
+from .parser import Money, fill_fields, parse_caption, parse_command, pick_targets, split_money
 from .passport import BadFile, Reader
-from .sheets import Book, explain
+from .sheets import Book, Stale, explain
 from .store import Store
 
 log = logging.getLogger("metatravel")
 RETRY = [10, 60, 300, 900, 3600]  # soniya
 PENDING_WAIT = 600  # pasportlar o'qilayotganda kelgan buyruq shuncha soniyagacha kutadi
+FIELDS = ("days", "price", "operator", "date")
+STALE = ("⚠️ Edit qilingan summa yozilmadi: bu odamning puli keyin \"tuzat\" bilan yoki jadvalda qo'lda "
+         "o'zgartirilgan. Pasportga reply qilib to'g'ri summani yozing, masalan: tuzat 1050")
 dp = Dispatcher()
 
 
@@ -58,6 +62,9 @@ class App:
         self.bot, self.store, self.sheet, self.reader = bot, store, sheet, reader
         self.lock = asyncio.Lock()  # jadvalga navbat bilan yoziladi
         self.ocr = asyncio.Semaphore(4)
+        self.money = asyncio.Lock()  # to'lov va uning hisobi birga yoziladi
+        self.locks = defaultdict(asyncio.Lock)  # bitta albom: o'qish, reply va edit navbat bilan
+        self.edited = {}  # (chat, xabar) -> eng oxirgi matni
 
     async def sheet_call(self, chat, grp, method, *a):
         """Pasport tashlangan sanadagi varaqda ishlaydi (varaq yo'q bo'lsa ochiladi)."""
@@ -125,7 +132,35 @@ class App:
             await self.say(m["chat"], m["msg"], m["grp"],
                            "❌ Bu pasport jadvalga yozilmadi. Muammo tuzatilgach /qayta deb yozing.")
 
+    async def pay(self, chat, grp, mid, idx, keys, split, explicit, fix):
+        """To'lovni yozadi. Shu xabar oldin yozgan bo'lsa (edit, qayta urinish), eskisi ayirilib o'rniga yoziladi."""
+        async with self.money:
+            old = self.store.payments(chat, mid, idx)
+            if any(r["void"] for r in old) and not fix:
+                raise Stale()
+            undo = {}
+            for r in old:
+                if not r["void"]:
+                    undo.setdefault(r["key"], []).append(Money(r["amount"], r["cur"]))
+            # "tuzat 900" -> "tuzat 950": keyin qo'shilgan to'lovlar yo'qolmasin
+            same = old and all(r["fix"] and not r["void"] for r in old) and set(undo) == set(keys)
+            over = fix and not same
+            last = self.store.last_paid({*keys, *undo})
+            res = await self.sheet_call(chat, grp, "pay", keys, split, explicit, over, undo, last)
+            self.store.record_pay(chat, mid, idx, res, over, fix)
+            return [(k, new) for k, new, m, _ in res if m]
+
     async def process(self, chat, grp, msgs):
+        async with self.locks[chat, grp]:
+            await self._process(chat, grp, msgs)
+
+    def values(self, chat, grp, msg) -> dict:
+        """Pasport maydonlari izohdan: rasmning o'z izohi, bo'lmasa albomning umumiy izohi."""
+        own = parse_caption(self.store.message(chat, msg)["caption"], config.OPERATORS)
+        all_ = parse_caption("\n".join(self.store.captions(chat, grp)), config.OPERATORS)
+        return {f: getattr(own, f) or getattr(all_, f) for f in FIELDS}
+
+    async def _process(self, chat, grp, msgs):
         if msgs[0]["kind"] == "pay":
             return await self.process_pay(chat, grp, msgs)
         results = await asyncio.gather(*(self.read_one(m) for m in msgs))
@@ -136,12 +171,11 @@ class App:
         rows, new = [], []
         for m, people in ready:
             # Albomda izoh odatda bitta rasmda turadi va hammasiga tegishli
-            own = parse_caption(m["caption"], config.OPERATORS)
-            all_ = parse_caption(common, config.OPERATORS)
+            fields = self.values(chat, grp, m["msg"])  # o'qish paytida edit qilingan bo'lsa, yangisi
             for i, p in enumerate(people):
                 key = f"{chat}:{m['msg']}:{i:02d}"
                 rows.append({"id": key, "day": m["day"], "name": p["name"],
-                             **{f: getattr(own, f) or getattr(all_, f) for f in ("days", "price", "operator", "date")},
+                             **fields,
                              "note": "" if p["ok"] else "Ismni tekshiring"})
                 new.append((key, m["msg"], p["name"]))
         if rows:
@@ -177,31 +211,34 @@ class App:
             return
         cmd = parse_command("\n".join(self.store.captions(chat, grp)))
         if not cmd or cmd.kind != "pay" or not cmd.money:
-            for m, _ in ready:
-                self.store.finish(chat, m["msg"])
-                await self.react(chat, m["msg"], False)
-            await self.say(chat, msgs[0]["msg"], grp, "⚠️ Zaklad: izohda summa topilmadi (masalan: 1100 tashladi).")
-            return
+            return await self.unpay_group(chat, grp, ready, cmd)
         known = self.store.all_passports(chat)
+
+        def payee(msg, i, name):  # edit: oldin kimga yozilgan bo'lsa, o'sha odam
+            old = self.store.payments(chat, msg, i)
+            return self.store.passport(old[0]["key"]) if old else match_name(name, known)
         # Summa butun albom bo'yicha bo'linadi: qayta urinishda ham har kimga o'z ulushi tushadi
         everyone = [(r["msg"], i) for r in self.store.group_results(chat, grp)
-                    for i, p in enumerate(json.loads(r["result"])) if match_name(p["name"], known)]
+                    for i, p in enumerate(json.loads(r["result"])) if payee(r["msg"], i, p["name"])]
         n = len(everyone)
         parts = [cmd.money] * n if cmd.each or cmd.fix else split_money(cmd.money, n) if n else []
         share = dict(zip(everyone, parts))
-        found, lost = [], []  # found: (xabar, pasport qatori, summa)
+        found, lost = [], []  # found: (xabar, rasmdagi tartibi, pasport qatori, summa)
         for m, people in ready:
             if not people:
                 lost.append((m, "pasport o'qilmadi"))
             for i, p in enumerate(people):
-                row = match_name(p["name"], known)
-                (found.append((m, row, share[(m["msg"], i)])) if row
+                row = payee(m["msg"], i, p["name"])
+                (found.append((m, i, row, share[(m["msg"], i)])) if row
                  else lost.append((m, f"{p['name']} jadvalda topilmadi")))
         out, paid, errors = [], set(), {}
-        for m, row, part in found:
+        for m, i, row, part in found:
             try:
-                res = await self.sheet_call(chat, row["grp"], "pay", [row["key"]], lambda _n, x=part: [x],
-                                            True, cmd.fix)
+                res = await self.pay(chat, row["grp"], m["msg"], i, [row["key"]], lambda _n, x=part: [x],
+                                     True, cmd.fix)
+            except Stale:
+                lost.append((m, f"{row['name']} puli keyin tuzat bilan yoki qo'lda o'zgartirilgan, tegilmadi"))
+                continue
             except Exception as e:
                 errors[m["msg"]] = (m, e)
                 continue
@@ -224,6 +261,27 @@ class App:
         if text:
             await self.say(chat, msgs[0]["msg"], grp, text)
 
+    async def unpay_group(self, chat, grp, ready, cmd):
+        """Zaklad izohida summa yo'q. Edit qilib olib tashlangan bo'lsa, oldin yozilgani ham bekor qilinadi."""
+        undone, text = 0, "⚠️ Zaklad: izohda summa topilmadi (masalan: 1100 tashladi)."
+        for m, _ in ready:
+            try:
+                if not cmd or cmd.kind != "ask":
+                    for r in self.store.payments(chat, m["msg"]):
+                        if row := self.store.passport(r["key"]):
+                            await self.pay(chat, row["grp"], m["msg"], r["idx"], [], lambda _n: [], True, False)
+                            undone += 1
+            except Stale:
+                text = STALE
+            except Exception as e:
+                await self.failed(m, e)
+                continue
+            self.store.finish(chat, m["msg"])
+            await self.react(chat, m["msg"], False)
+        if undone:
+            text = f"↩️ Zaklad izohidan summa olib tashlandi: {undone} ta to'lov bekor qilindi."
+        await self.say(chat, ready[0][0]["msg"], grp, text)
+
     def report(self, chat, grp, rows):
         nums = {p["key"]: i for i, p in enumerate(self.store.passports(chat, grp), 1)}
         tab = self.sheet.name(self.store.day_of(chat, grp) or now_day())
@@ -241,30 +299,102 @@ class App:
         return "\n".join(out).replace("\n\n\n", "\n\n")
 
     # ---------------- reply
+    def is_action(self, m, grp, text) -> bool:
+        if parse_command(text):
+            return True
+        # Rasm/fayl hech qachon "keyin to'ldirish" emas: reply qilib tashlangan yangi pasport yutilib ketmasin
+        media = getattr(m, "photo", None) or getattr(m, "document", None)
+        return not media and bool(self.fill_fields(m.chat.id, grp, text))
+
+    async def wait_read(self, chat, mid, grp, text) -> bool:
+        """Guruhga "kuting" deb yozib bo'lmaydi: pasportlar o'qilib bo'lguncha jim kutamiz."""
+        for _ in range(PENDING_WAIT):
+            if not self.store.is_pending(chat, grp):
+                return True
+            await asyncio.sleep(1)
+        await self.react(chat, mid, False)
+        await self.say(chat, mid, grp, "⏳ Pasportlar o'qilmay qoldi, bu buyruq bajarilmadi: " + escape(text))
+        return False
+
     async def reply(self, m: Message, grp: str, text: str) -> bool:
         """True = bu buyruq edi (bajarildi yoki javob berildi)."""
         chat, mid = m.chat.id, m.message_id
-        cmd = parse_command(text)
-        # Rasm/fayl hech qachon "keyin to'ldirish" emas: reply qilib tashlangan yangi pasport yutilib ketmasin
-        media = getattr(m, "photo", None) or getattr(m, "document", None)
-        details = cmd is None and not media and bool(self.fill_fields(chat, grp, text))
-        if cmd is None and not details:
+        if not self.is_action(m, grp, text):
             return False
-        if self.store.is_done(chat, mid):
+        if self.store.is_done(chat, mid) or not await self.wait_read(chat, mid, grp, text):
             return True
-        # Guruhga "kuting" deb yozib bo'lmaydi: pasportlar o'qilib bo'lguncha jim kutamiz
-        for _ in range(PENDING_WAIT):
-            if not self.store.is_pending(chat, grp):
-                break
-            await asyncio.sleep(1)
-        else:
-            await self.react(chat, mid, False)
-            await self.say(chat, mid, grp, "⏳ Pasportlar o'qilmay qoldi, bu buyruq bajarilmadi: " + escape(text))
-            return True
+        async with self.locks[chat, grp]:
+            # Kutayotganda edit qilingan yoki bajarilgan bo'lsa, eski matn yozilmaydi
+            if self.store.is_done(chat, mid) or self.edited.get((chat, mid), text) != text:
+                return True
+            return await self.apply(m, grp, text)
+
+    @staticmethod
+    def unclear(cmd, people) -> bool:
+        return bool(cmd and cmd.kind == "ask" and not (len(people) == 1 and "otkaz" in cmd.ask))
+
+    async def reply_edited(self, m: Message, text: str):
+        """Reply edit qilindi: oldin yozgani bekor qilinib, yangi matn bo'yicha yoziladi."""
+        chat, mid = m.chat.id, m.message_id
+        self.edited[chat, mid] = text
+        act = self.store.action(chat, mid)
+        to = m.reply_to_message
+        grp = act["grp"] if act else self.store.group_of(chat, to.message_id) if to else None
+        if not grp or not (act or self.is_action(m, grp, text)) or not await self.wait_read(chat, mid, grp, text):
+            return
+        async with self.locks[chat, grp]:
+            if self.edited[chat, mid] != text:
+                return  # yana edit qilindi
+            act = self.store.action(chat, mid)
+            if act is None:
+                if self.is_action(m, grp, text) and not self.store.is_done(chat, mid):
+                    await self.apply(m, grp, text)
+                return
+            if act["text"] == text:
+                return
+            cmd, people = parse_command(text), self.store.passports(chat, grp)
+            # Yangi matn tushunarsiz bo'lsa eskisi o'z joyida qoladi, apply sababini adminga aytadi
+            bad = self.unclear(cmd, people) or (cmd and pick_targets(text, [p["name"] for p in people],
+                                                                     config.OPERATORS).error)
+            if not bad and not (act["kind"] == "pay" and cmd and cmd.kind == "pay"):
+                try:
+                    await self.undo(chat, mid, grp, act, people)
+                except Exception as e:
+                    log.exception("Edit bajarilmadi")
+                    await self.react(chat, mid, False)
+                    await self.say(chat, mid, grp, STALE if isinstance(e, Stale) else
+                                   "❌ Edit jadvalga yozilmadi. Xabarni yana bir marta edit qiling.")
+                    return
+                self.store.forget_action(chat, mid)
+                if not self.is_action(m, grp, text):
+                    await self.say(chat, mid, grp, "↩️ Xabar edit qilindi, oldingisi bekor bo'ldi: " + escape(act["text"]))
+                    return
+            await self.apply(m, grp, text, edited=True)
+
+    async def undo(self, chat, mid, grp, act, people):
+        data = json.loads(act["data"])
+        if act["kind"] == "pay":
+            await self.pay(chat, grp, mid, 0, [], lambda _n: [], True, False)
+        elif act["kind"] == "refuse":
+            await self.sheet_call(chat, grp, "restore", data)
+        elif act["kind"] == "fill":
+            now = self.store.filled(chat, grp)
+            back = {f: prev for f, (new, prev) in data.items() if now.get(f) == new}  # keyin almashtirilganiga tegmaymiz
+            if back:
+                await self.sheet_call(chat, grp, "update", {
+                    p["key"]: {f: self.values(chat, grp, p["msg"])[f] if v is None else v for f, v in back.items()}
+                    for p in people})
+            for f, v in back.items():
+                self.store.unfill(chat, grp, f) if v is None else self.store.set_filled(chat, grp, {f: v})
+
+    async def apply(self, m, grp, text, edited=False) -> bool:
+        chat, mid = m.chat.id, m.message_id
+        cmd = parse_command(text)
+        details = cmd is None
         people = self.store.passports(chat, grp)
         if not people:
             return False
-        if cmd and cmd.kind == "ask" and not (len(people) == 1 and "otkaz" in cmd.ask):
+        if self.unclear(cmd, people):
             await self.react(chat, mid, False)
             await self.say(chat, mid, grp, cmd.ask)
             return True
@@ -276,8 +406,9 @@ class App:
                 fields = self.fill_fields(chat, grp, text)  # pasportlar endi o'qilgan: qayta hisoblaymiz
                 if not fields:
                     return False
+                prev = self.store.filled(chat, grp)
                 await self.fill(chat, mid, grp, people, fields)
-                self.store.mark_done(chat, mid)
+                self.store.set_action(chat, mid, grp, text, "fill", {f: [v, prev.get(f)] for f, v in fields.items()})
                 await self.react(chat, mid, True)
                 return True
             t = pick_targets(text, [p["name"] for p in people], config.OPERATORS)
@@ -288,7 +419,7 @@ class App:
             keys = [keys[i] for i in t.idx]
             if cmd.kind == "pay":
                 split = (lambda n: [cmd.money] * n) if cmd.each or cmd.fix else (lambda n: split_money(cmd.money, n))
-                res = await self.sheet_call(chat, grp, "pay", keys, split, t.explicit, cmd.fix)
+                res = await self.pay(chat, grp, mid, 0, keys, split, t.explicit, cmd.fix)
                 head, lines = "💰 To'lov yozildi", [(k, f": {v}") for k, v in res]
                 if len(res) > 1 and not cmd.each and not cmd.fix:
                     head += f" (summa {len(res)} kishiga teng bo'lindi)"
@@ -298,12 +429,18 @@ class App:
             else:
                 head, lines = "🔴 Otkaz belgilandi", [(k, "") for k in
                                                      await self.sheet_call(chat, grp, "refuse", keys)]
+        except Stale:
+            await self.react(chat, mid, False)
+            await self.say(chat, mid, grp, STALE)
+            return True
         except Exception:
             log.exception("Reply bajarilmadi")
             await self.react(chat, mid, False)
-            await self.say(chat, mid, grp, "❌ Jadvalga yozib bo'lmadi. Jadvalni tekshirib, qayta yozing.")
+            await self.say(chat, mid, grp, "❌ Edit jadvalga yozilmadi. Xabarni yana bir marta edit qiling." if edited
+                           else "❌ Jadvalga yozib bo'lmadi. Jadvalni tekshirib, qayta yozing.")
             return True
-        self.store.mark_done(chat, mid)
+        kind = cmd.kind if cmd.kind in ("pay", "restore") else "refuse"
+        self.store.set_action(chat, mid, grp, text, kind, [k for k, _ in lines])
         await self.react(chat, mid, bool(lines))
         if not lines:
             await self.say(chat, mid, grp, "⚠️ Bu pasportlar jadvalda topilmadi (qator o'chirilgan bo'lishi mumkin).")
@@ -330,21 +467,42 @@ class App:
                        escape(" | ".join(str(v) for v in fields.values())))
 
     async def caption_edited(self, chat, mid, text):
-        grp = self.store.set_caption(chat, mid, text)
-        if not grp or self.store.is_pending(chat, grp):
-            return  # hali yozilmagan bo'lsa yangi izoh o'zi olinadi
-        people = self.store.passports(chat, grp)
-        cap = parse_caption(text, config.OPERATORS)
-        fields = {f: getattr(cap, f) for f in ("days", "price", "operator", "date") if getattr(cap, f) != ""}
-        if people and fields:
+        row = self.store.message(chat, mid)
+        if not row:
+            return
+        grp = row["grp"]
+        async with self.locks[chat, grp]:  # hozir o'qilayotgan bo'lsa, yozib bo'lishini kutadi
+            if row["kind"] == "pay":
+                if self.store.set_caption(chat, mid, text):
+                    self.store.reopen(chat, grp)
+                return
+            people = self.store.passports(chat, grp)
+            was = self.store.message(chat, mid)["caption"]
+            before = {p["key"]: self.values(chat, grp, p["msg"]) for p in people}
+            if not self.store.set_caption(chat, mid, text):
+                return
+            filled, changes = self.store.filled(chat, grp), {}
+            for p in people:
+                new = self.values(chat, grp, p["msg"])
+                # Faqat o'zgargan maydon: reply bilan to'ldirilgan boshqa maydonlar bosilib ketmaydi
+                diff = {f: new[f] if new[f] != "" else filled.get(f, "")
+                        for f in FIELDS if new[f] != before[p["key"]][f]}
+                if diff:
+                    changes[p["key"]] = diff
+            if not changes:
+                return
             try:
-                n = await self.sheet_call(chat, grp, "update", {p["key"]: fields for p in people})
-                await self.react(chat, mid, True)
-                await self.say(chat, mid, grp, f"✏️ Izoh o'zgardi, {n} ta qator yangilandi.")
+                n = await self.sheet_call(chat, grp, "update", changes)
             except Exception:
                 log.exception("Izoh yangilanmadi")
+                self.store.set_caption(chat, mid, was)  # keyingi edit farqni to'g'ri topsin
                 await self.react(chat, mid, False)
-                await self.say(chat, mid, grp, "❌ Yangi izoh jadvalga yozilmadi. Qatorni qo'lda tuzating.")
+                await self.say(chat, mid, grp, "❌ Yangi izoh jadvalga yozilmadi. Izohni yana bir marta edit qiling.")
+                return
+            for f in {f for d in changes.values() for f, v in d.items() if v != filled.get(f)}:
+                self.store.unfill(chat, grp, f)
+            await self.react(chat, mid, True)
+            await self.say(chat, mid, grp, f"✏️ Izoh o'zgardi, {n} ta qator yangilandi.")
 
 
 def _key(name: str) -> str:
@@ -441,10 +599,15 @@ async def on_message(m: Message, app: App | None):
                       m.date.astimezone(config.TZ).strftime("%d.%m.%Y"), kind="pay" if pay else "passport")
 
 
-@dp.edited_message(allowed, F.caption)
+@dp.edited_message(allowed, F.photo | F.document | F.text)
 async def on_edit(m: Message, app: App | None):
-    if app:
-        await app.caption_edited(m.chat.id, m.message_id, m.caption)
+    if app is None:
+        return
+    text = m.text or m.caption or ""
+    if app.store.message(m.chat.id, m.message_id):
+        await app.caption_edited(m.chat.id, m.message_id, text)
+    elif not is_pay_topic(m):
+        await app.reply_edited(m, text)
 
 
 async def main():

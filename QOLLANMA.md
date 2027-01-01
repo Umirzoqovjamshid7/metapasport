@@ -132,5 +132,9 @@ bo'linadi (`har biri 1100 tashladi` = har biriga 1100). `yana 300 tashladi` oldi
 👍 = yozildi. 👎 = yozilmadi: ism jadvalda topilmadi, pasport o'qilmadi yoki izohda summa yo'q.
 Sababi adminga shaxsiy chatda boradi.
 
-Izohni tahrirlasangiz, jadval ham yangilanadi. To'lov reply'ini tahrirlash hisobga olinmaydi, `tuzat` ishlating.
+**Edit.** Xabar edit qilinsa, jadval ham o'zgaradi: pasport izohi, reply (`1100 tashladi` -> `1050 tashladi`, `otkaz`,
+`Sardor`) va Zaklad izohi. Eski summa ayirilib, o'rniga yangisi yoziladi, ikki marta qo'shilmaydi. Izohdan olib
+tashlangan narsa jadvaldan ham o'chadi. Summa keyin `tuzat` bilan yoki jadvalda qo'lda o'zgartirilgan bo'lsa, edit
+unga tegmaydi (👎, sababi adminga boradi). Rasmning o'zi almashtirilsa, ism o'zgarmaydi: pasportni qayta tashlang.
+
 Xatodan keyin yozilmay qolganlarini qayta o'qitish: `/qayta` (guruhdan darhol o'chiriladi).

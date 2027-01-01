@@ -2,7 +2,7 @@
 import gspread
 from gspread.utils import ValueInputOption, ValueRenderOption, rowcol_to_a1
 
-from .parser import Money, add_to_cell, norm
+from .parser import Money, add_to_cell, norm, sub_from_cell
 
 # maydon: (yaratiladigan sarlavha, jadvalda uchrashi mumkin bo'lgan boshqa nomlar)
 COLUMNS = {
@@ -20,6 +20,10 @@ COLUMNS = {
 REFUSED, PAID = "Otkaz", "Pul tashladi"
 RED = {"red": 0.96, "green": 0.45, "blue": 0.45}
 HEAD = {"red": 0.81, "green": 0.89, "blue": 0.95}  # sarlavha foni (och ko'k)
+
+
+class Stale(Exception):
+    """Summani odam qo'lda (yoki `tuzat` bilan) o'zgartirgan: edit uni jimgina bosib ketmasin."""
 
 
 def explain(e: Exception) -> str:
@@ -206,23 +210,46 @@ class Sheet:
             self._paint(cols, [idx[k] for k in keys], False)
         return keys
 
-    def pay(self, keys: list[str], split, explicit: bool, fix: bool) -> list[tuple[str, object]]:
-        """split(n) -> n ta Money. Ism aytilmagan bo'lsa otkaz bo'lganlar hisobga olinmaydi."""
+    def pay(self, keys: list[str], split, explicit: bool, fix: bool, undo: dict | None = None,
+            last: dict | None = None) -> list[tuple]:
+        """split(n) -> n ta Money. Ism aytilmagan bo'lsa otkaz bo'lganlar hisobga olinmaydi.
+
+        undo: {key: [Money]} shu xabar oldin yozgan summalar (edit): ular ayirilib, o'rniga yangisi yoziladi.
+        last: {key: bot oxirgi yozgan qiymat}. Katak undan farq qilsa, uni odam o'zgartirgan: Stale.
+        Qaytadi: [(key, yangi qiymat, Money yoki None (faqat ayirilgan), eski qiymat)]"""
+        undo, last = undo or {}, last or {}
         cols, vals = self._load()
         idx = self._index(cols, vals)
+        paid = lambda k: self._cell(vals, idx[k], cols["paid"])
+        refused = lambda k: self._cell(vals, idx[k], cols["status"]) == REFUSED
         keys = [k for k in keys if k in idx]
         if not explicit:
-            alive = [k for k in keys if self._cell(vals, idx[k], cols["status"]) != REFUSED]
-            keys = alive or keys
-        if not keys:
-            return []
-        out, changes = [], []
-        parts: list[Money] = split(len(keys))
+            keys = [k for k in keys if not refused(k) or k in undo] or keys
+        base = {}
+        for k in undo:
+            if k not in idx or (fix and k in keys):
+                continue
+            if paid(k) != last.get(k):
+                raise Stale(k)
+            try:
+                base[k] = sub_from_cell(paid(k), undo[k])
+            except ValueError as e:
+                raise Stale(k) from e
+        out, changes, was_red = [], [], []
+        parts: list[Money] = split(len(keys)) if keys else []
         for k, m in zip(keys, parts):
-            new = add_to_cell(self._cell(vals, idx[k], cols["paid"]), m, fix)
-            out.append((k, new))
+            new = add_to_cell(base.get(k, paid(k)), m, fix)
+            out.append((k, new, m, paid(k)))
+            if refused(k) and k in undo:  # to'lovdan keyin otkaz bo'lgan: summa tuzatiladi, otkaz qoladi
+                changes.append((idx[k], {"paid": new}))
+                continue
             changes.append((idx[k], {"paid": new, "status": PAID}))
-        was_red = [idx[k] for k in keys if self._cell(vals, idx[k], cols["status"]) == REFUSED]
+            if refused(k):
+                was_red.append(idx[k])
+        for k, new in base.items():
+            if k not in keys:
+                out.append((k, new, None, paid(k)))
+                changes.append((idx[k], {"paid": new} if new != "" or refused(k) else {"paid": new, "status": ""}))
         # Rang oldin: summa yozilgach xato chiqsa, qayta yuborish pulni ikki marta qo'shib qo'yardi
         if was_red:
             self._paint(cols, was_red, False)
