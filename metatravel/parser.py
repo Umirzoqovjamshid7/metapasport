@@ -31,7 +31,7 @@ _DATE = re.compile(
 _DAYS = re.compile(
     r"(?<![\d.])((?:\d{1,2}\s*[/,-]\s*)*\d{1,2})\s*-?\s*(?:kun|dney|dnya|dnev|den\b|dn\b|day)\w*")
 _PHONE = re.compile(r"\+?998[\s()-]*\d{2}[\s()-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}|\+?\d{9,}")
-_COUNT = re.compile(r"(?<!\d)\d{1,2}\s*-?\s*(?:ta|tasi|kishi|kishilik|nafar|odam|chelovek|pasport)\w*\b")
+_COUNT = re.compile(r"(?<!\d)\d{1,2}\s*-?\s*(?:ta(?!shla)|tasi|kishi|kishilik|nafar|odam|chelovek|pasport)\w*\b")
 _REF = re.compile(r"[#№]\s*(\d{1,2})(?!\d)")
 _MONEY = re.compile(
     r"(?<![\d.,])(\$)?\s*(\d{1,3}(?:[ .,]\d{3})+(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d))"
@@ -332,6 +332,30 @@ def add_to_cell(old, new: Money, fix: bool = False):
     parts = [fmt(Money(v, c)) for c, v in total.items()]
     if len(parts) == 1:
         return parts[0]
+    return " + ".join(f"{p}$" if not isinstance(p, str) else p for p in parts)
+
+
+def sub_from_cell(old, gone: list[Money]):
+    """Katakdan shu xabar oldin yozgan summalarni ayiradi (xabar edit qilinganda). Ajratib bo'lmasa ValueError."""
+    if isinstance(old, (int, float)):
+        have = [Money(float(old), "usd" if old < 100_000 else "uzs")]
+    else:
+        have = []
+        for part in str(old).split("+"):
+            found = find_money(norm(part))
+            if len(found) != 1:
+                raise ValueError(f"katakni o'qib bo'lmadi: {old}")
+            have += found
+    total: dict[str, float] = {}
+    for m in have:
+        total[m.cur] = total.get(m.cur, 0) + m.amount
+    for m in gone:
+        total[m.cur] = round(total.get(m.cur, 0) - m.amount, 2)
+    if any(v < 0 for v in total.values()):
+        raise ValueError(f"katakdagi summa kutilganidan kam: {old}")
+    parts = [fmt(Money(v, c)) for c, v in total.items() if v]
+    if len(parts) < 2:
+        return parts[0] if parts else ""
     return " + ".join(f"{p}$" if not isinstance(p, str) else p for p in parts)
 
 

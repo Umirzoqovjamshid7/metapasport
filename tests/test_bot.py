@@ -100,6 +100,7 @@ def test_fill_step_by_step(monkeypatch):
     ("otkaz", "refuse", None), ("Отказ бўлди", "refuse", None), ("отказ", "refuse", None),
     ("otkaz emas", "restore", None), ("1100", "pay", 1100), ("1100$ tashladi", "pay", 1100),
     ("pul tashladi 1 100", "pay", 1100), ("1100 доллар ташлади", "pay", 1100),
+    ("50 tashladi", "pay", 50), ("3 ta pasport 90$ tashladi", "pay", 90),
     ("оплатил 500", "pay", 500), ("5 mln so'm to'ladi", "pay", 5_000_000), ("3 kishi 3300 tashladi", "pay", 3300),
     ("pul tashladi", "ask", None), ("2 kishi otkaz", "ask", None), ("500 va 600 tashladi", "ask", None),
     ("1100 tashlamadi", None, None), ("ertaga 1100 tashlaydi", None, None), ("pul tashladimi?", None, None),
@@ -460,3 +461,121 @@ def test_ocr_image():
     [r] = asyncio.run(passport.Reader().read(b.getvalue(), True))
     assert r["name"] == want[0]["name"]
     with pytest.raises(passport.BadFile): asyncio.run(passport.Reader().read(b"junk", False))
+
+
+def test_edit(monkeypatch):
+    """Guruhda nima edit qilinsa, jadvalda ham o'zgaradi. Pul ikki marta qo'shilmaydi."""
+    monkeypatch.setattr(config, "OPERATORS", []); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    ws = FakeWS([], 5, 4)
+    app, said, _ = make(ws, {"a": ["KARIMOV ANVAR"], "b": ["ALIYEV SARDOR"]})
+    msg = lambda i, to=10: NS(chat=NS(id=-1), message_id=i, reply_to_message=NS(message_id=to))
+    def both(t):
+        c = ws.g[0].index(t); return [r[c] if c < len(r) else "" for r in ws.g[1:3]]
+    ok = lambda i: app.bot.reacts[(-1, i)] == config.OK_REACTION
+    async def go():
+        async def tick():
+            for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+        app.store.enqueue(-1, 10, "a1", 1, "a", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0)
+        app.store.enqueue(-1, 11, "a1", 1, "b", 0, "", "25.12.2026", 0)
+        await tick()
+        await app.caption_edited(-1, 10, "7 kunlik 1050 Ziyoda"); assert both("Narxi") == [1050, 1050]
+        await app.reply(msg(20), "a1", "narxi 1300")
+        await app.caption_edited(-1, 10, "7 kunlik 1050"); assert both("Operator") == ["", ""]
+        assert both("Narxi") == [1300, 1300]                       # reply bilan yozilgani bosilmadi
+        await app.caption_edited(-1, 11, "900 Malika")             # faqat o'sha rasmdagi odam
+        assert both("Operator")[1] == "Malika" and both("Narxi")[1] == 900
+        # to'lov reply'i
+        await app.reply(msg(30), "a1", "2200 tashladi"); assert both("Pul tashladi") == [1100, 1100]
+        await app.reply(msg(31), "a1", "№1 yana 300 tashladi")
+        await app.reply_edited(msg(30), "2100 tashladi"); assert both("Pul tashladi") == [1350, 1050] and ok(30)
+        await app.reply_edited(msg(30), "2100 tashladi"); assert both("Pul tashladi") == [1350, 1050]
+        await app.reply_edited(msg(30), "№2 1050 tashladi"); assert both("Pul tashladi") == [300, 1050]
+        await app.reply_edited(msg(30), "500 va 600 tashladi")     # tushunarsiz: eskisi qoladi
+        assert both("Pul tashladi") == [300, 1050] and not ok(30)
+        ws.fail = 1; await app.reply_edited(msg(30), "№2 1000 tashladi"); assert "❌" in said[-1]
+        await app.reply_edited(msg(30), "№2 1010 tashladi"); assert both("Pul tashladi") == [300, 1010]
+        await app.reply_edited(msg(30), "№2 1000 tashlamadi")
+        assert both("Pul tashladi") == [300, ""] and both("Holat") == ["Pul tashladi", ""]
+        await app.reply_edited(msg(30), "№2 1050 tashladi"); assert both("Pul tashladi") == [300, 1050]
+        # tuzat, keyin qo'shilgan to'lov, qo'lda o'zgartirish
+        await app.reply(msg(32), "a1", "№1 tuzat 900"); await app.reply(msg(33), "a1", "№1 yana 200 tashladi")
+        await app.reply_edited(msg(32), "№1 tuzat 950"); assert both("Pul tashladi") == [1150, 1050]
+        await app.reply_edited(msg(31), "№1 yana 400 tashladi"); assert both("Pul tashladi")[0] == 1150 and not ok(31)
+        ws.g[2][ws.g[0].index("Pul tashladi")] = 777
+        await app.reply_edited(msg(30), "№2 1000 tashladi"); assert both("Pul tashladi")[1] == 777 and "qo'lda" in said[-1]
+        # otkaz va to'ldirish
+        await app.reply(msg(40), "a1", "№1 otkaz"); await app.reply_edited(msg(40), "№2 otkaz")
+        assert both("Holat") == ["Pul tashladi", "Otkaz"] and ws.red == {2}
+        await app.reply_edited(msg(33), "№1 yana 100 tashladi"); assert both("Pul tashladi")[0] == 1050
+        await app.reply_edited(msg(40), "rahmat"); assert not ws.red
+        await app.reply(msg(41), "a1", "operator: Sardor"); await app.reply_edited(msg(41), "operator: Nodira")
+        assert both("Operator") == ["Nodira", "Nodira"]
+        await app.reply_edited(msg(41), "rahmat"); assert both("Operator") == ["Malika", "Malika"]  # izohdagisi qaytdi
+        assert not await app.reply(msg(42), "a1", "rahmat")        # oddiy gap edit bilan buyruqqa aylandi
+        await app.reply_edited(msg(42), "№1 yana 50 tashladi"); assert both("Pul tashladi")[0] == 1100
+        # reply hali kutayotganda edit: faqat yangi summa yoziladi
+        app.store.enqueue(-1, 50, "m50", 1, "a", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0)
+        one = asyncio.create_task(app.reply(msg(51, 50), "m50", "1100 tashladi")); await asyncio.sleep(0)
+        two = asyncio.create_task(app.reply_edited(msg(51, 50), "1050 tashladi")); await asyncio.sleep(0)
+        await tick(); await asyncio.gather(one, two)
+        assert ws.g[3][ws.g[0].index("Pul tashladi")] == 1050
+    asyncio.run(go())
+
+
+def test_edit_during_ocr(monkeypatch):
+    """Pasport o'qilayotgan paytda izoh edit qilinsa ham yangi narx tushadi."""
+    monkeypatch.setattr(config, "OPERATORS", []); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    ws = FakeWS([], 5, 4); app, *_ = make(ws, {"a": ["KARIMOV ANVAR"]})
+    async def go():
+        app.store.enqueue(-1, 10, "m10", 1, "a", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0)
+        (k, ms), = app.store.due().items()
+        p = asyncio.create_task(app.process(*k, ms)); await asyncio.sleep(0)
+        await app.caption_edited(-1, 10, "7 kunlik 1050 Ziyoda"); await p
+        assert col(ws, "Narxi") == [1050]
+    asyncio.run(go())
+
+
+def test_edit_zaklad(monkeypatch):
+    monkeypatch.setattr(config, "OPERATORS", []); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    monkeypatch.setattr(B, "RETRY", [0, 0])
+    ws = FakeWS([], 5, 4)
+    app, said, _ = make(ws, {"ab": ["KARIMOV ANVAR", "ALIYEV SARDOR"]})
+    paid = lambda: [r[ws.g[0].index("Pul tashladi")] for r in ws.g[1:]]
+    async def go():
+        async def tick():
+            for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+        app.store.enqueue(-1, 10, "m10", 1, "ab", 0, "7 kunlik 1100 Ziyoda", "25.12.2026", 0); await tick()
+        app.store.enqueue(-1, 20, "m20", 2, "ab", 0, "2200 tashladi", "26.12.2026", 0, kind="pay"); await tick()
+        assert paid() == [1100, 1100]
+        await app.caption_edited(-1, 20, "2100 tashladi"); await tick(); assert paid() == [1050, 1050]
+        ws.fail = 1; await app.caption_edited(-1, 20, "2000 tashladi"); await tick(); await tick(); await tick()
+        assert paid() == [1000, 1000]                              # xatodan keyin qayta urinish ikki marta yozmaydi
+        await app.caption_edited(-1, 20, "tashlamadi"); await tick(); assert paid() == ["", ""]
+        await app.caption_edited(-1, 20, "har biri 900 tashladi"); await tick(); assert paid() == [900, 900]
+    asyncio.run(go())
+
+
+def test_edit_dispatch(monkeypatch):
+    """Haqiqiy edited_message update'i reply'gacha yetib boradi."""
+    from aiogram import Bot
+    from aiogram.types import Update
+    monkeypatch.setattr(config, "CHAT_IDS", {-100}); monkeypatch.setattr(config, "TOPIC_IDS", {7})
+    monkeypatch.setattr(config, "OPERATORS", []); monkeypatch.setattr(config, "ADMIN_IDS", {999})
+    ws = FakeWS([], 5, 4); app, *_ = make(ws, {"a": ["KARIMOV ANVAR"]})
+    def upd(kind, i, text, reply=None, **kw):
+        m = {"message_id": i, "date": 1798176000, "chat": {"id": -100, "type": "supergroup"}, "message_thread_id": 7,
+             "from": {"id": 5, "is_bot": False, "first_name": "Z"}, "is_topic_message": True, **kw}
+        m["caption" if "photo" in kw else "text"] = text
+        if kind == "edited_message": m["edit_date"] = 1798176001
+        if reply: m["reply_to_message"] = {"message_id": reply, "date": 1, "chat": m["chat"]}
+        return Update.model_validate({"update_id": i, kind: m})
+    ph = {"photo": [{"file_id": "a", "file_unique_id": "a", "width": 9, "height": 9}]}
+    async def go():
+        bot = Bot("1:a"); feed = lambda u: B.dp.feed_update(bot, u, app=app)
+        await feed(upd("message", 1, "7 kunlik 1100 Ziyoda", **ph))
+        app.store.db.execute("UPDATE messages SET next_try=0")
+        for (c, g), m in app.store.due().items(): await app.process(c, g, m)
+        await feed(upd("edited_message", 1, "7 kunlik 1050 Ziyoda", **ph)); assert col(ws, "Narxi") == [1050]
+        await feed(upd("message", 2, "1100 tashladi", 1)); assert col(ws, "Pul tashladi") == [1100]
+        await feed(upd("edited_message", 2, "1050 tashladi", 1)); assert col(ws, "Pul tashladi") == [1050]
+    asyncio.run(go())
